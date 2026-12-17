@@ -1,0 +1,2161 @@
+//! Turning sensors and a command into joint targets — and scheduling the skills.
+//!
+//! Everything here is pure computation between [`duck_control::io::RobotIo::read`] and the
+//! safety layer's `apply`. It holds no IO handle — by construction it cannot command a
+//! motor, only propose targets.
+//!
+//! The tick, in order:
+//!
+//! ```text
+//! skill windows ← advance / expire (roulade window, kick timer, ground-pick phase, sit↔stand rise)
+//! command      ← the caller's smoothed command, re-encoded for the active skill
+//! net          ← roulade > kick > ground pick > sit/rise > stand-by-magnitude > walk
+//! action       ← ONNX, in the layout of the network's own family (61-D or 65-D)
+//! targets      ← home pose + action_scale × action — the mouth too, under a mouth-family net
+//! filters      ← optional first-order low-pass on head and legs
+//! ```
+//!
+//! The priority chain and every numeric default come from `microduck_runtime`'s
+//! `control_step`, which this replaces. Two of its subtleties are worth naming because they
+//! are easy to "fix" by accident:
+//!
+//!  - **A kick window runs at standing tuning.** The kick's observation carries an all-zero
+//!    command, and in the prototype the standing transition fires on exactly that — so a
+//!    kick runs at `standing_action_scale` and the softened standing gain. Kept, because
+//!    the kicks were tuned against it.
+//!  - **The sitstand *rise* also runs at the standing gain** (its command is all-zero),
+//!    while the *sit* does not (its posture flag makes the twist magnitude 1). Same
+//!    mechanism, same reason.
+//!
+//! One deliberate divergence: the prototype tracks the standing action scale by
+//! saving/restoring `action_scale` on transitions, which can leave a stale value behind
+//! after a sit→stand cycle until the next walk. Here scale and gain are recomputed from
+//! the active state every tick — same values on every path that matters, no leftovers.
+//!
+//! A second: **one move at a time, and none from the seat** ([`Controller::move_blocked`]). The
+//! prototype let a pick preempt a kick's tail and a chaining skill roll out of a kick or the seat;
+//! here each is refused, and a seated robot accepts only standing up — and a skill whose
+//! `entry_pose` is seated, which runs in the seat's place and hands the seat back when it ends.
+
+use duck_control::model::{DEFAULT_POSITION, MOUTH_INDEX, NUM_JOINTS};
+use duck_control::obs::{Action, Command, Observation};
+use duck_control::policy::{Net, Policy, PolicyError};
+use robotd_params::EntryPose;
+
+/// Where the robot is in the sit↔stand cycle, from outside the controller.
+///
+/// [`Sit`] with the two things that change what may start folded in: the glide down
+/// (`sit_settle`) and a seat about to rise by itself (`auto_rise`). Published by the loop as a
+/// byte, so `robot.do` refuses exactly what the loop would drop — see [`pose_blocks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Seat {
+    Up = 0,
+    /// Sat down and still gliding into the seat.
+    SittingDown = 1,
+    /// In the seat, settled.
+    Seated = 2,
+    /// Standing up, by request or by itself.
+    Rising = 3,
+}
+
+impl Seat {
+    /// The byte [`Self::from_u8`] reads back.
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(value: u8) -> Seat {
+        match value {
+            1 => Seat::SittingDown,
+            2 => Seat::Seated,
+            3 => Seat::Rising,
+            _ => Seat::Up,
+        }
+    }
+
+    /// In the seat or on the way into it: what `robot.state`'s `sitting` says, and what tells a
+    /// client that standing up is `sit_toggle` rather than `robot.init`.
+    pub fn is_sitting(self) -> bool {
+        matches!(self, Seat::SittingDown | Seat::Seated)
+    }
+}
+
+/// Why a move that starts from `entry` cannot start with the robot at `seat`, or `None` when it
+/// can. **The one rule**, read by the loop ([`Controller::start_skill`] and the ground pick) and
+/// by `robot.do` at the door, so the two cannot drift apart into "queued" followed by nothing.
+pub fn pose_blocks(seat: Seat, entry: EntryPose) -> Option<&'static str> {
+    match (seat, entry) {
+        (Seat::Rising, _) => Some("the robot is standing up"),
+        (Seat::SittingDown, EntryPose::Seated) => Some("still sitting down"),
+        (Seat::SittingDown | Seat::Seated, EntryPose::Standing) => Some(SITTING),
+        (Seat::Up, EntryPose::Seated) => Some(STANDING),
+        (Seat::Seated, EntryPose::Seated) | (Seat::Up, EntryPose::Standing) => None,
+    }
+}
+
+/// Why a standing move is refused from the seat, and a seated one standing. `robot.do` answers
+/// with the same words before the request reaches the loop.
+pub const SITTING: &str = "the robot is sitting — stand it up first";
+pub const STANDING: &str = "this skill starts from the seat — sit the robot down first";
+
+/// A skill's scale and gain: its own overrides, falling back to the tuning of the pose it runs in.
+///
+/// Standing, that is the gait's — at standing tuning while the twist is inside the standing
+/// threshold, which is how a kick keeps running at the tuning it was tuned against while a roulade
+/// can ask for something else. **Seated, it is the seat's**: scale 1.0 and full gain, what the
+/// sitstand network holds the seat at, so a seated skill takes the seat over and hands it back
+/// with no jump in stiffness, whatever its twist.
+fn skill_tuning(
+    tuning: &Tuning,
+    overrides: Option<&robotd_params::SkillOverrides>,
+    seated: bool,
+    standing_tuned: bool,
+) -> (f64, u16) {
+    let (scale, ratio) = if seated {
+        (1.0, 1.0)
+    } else if standing_tuned {
+        (tuning.standing_action_scale, tuning.standing_gain_ratio)
+    } else {
+        (tuning.action_scale, 1.0)
+    };
+    let scale = overrides.and_then(|o| o.action_scale).unwrap_or(scale);
+    let ratio = overrides.and_then(|o| o.gain_ratio).unwrap_or(ratio);
+    (scale, (tuning.gain as f64 * ratio).round() as u16)
+}
+
+/// Whether a contract-less skill must be refused on a robot whose deployment HOME is `home`.
+fn contractless_home_blocked(home: &[f64; NUM_JOINTS]) -> Option<&'static str> {
+    let differs = home
+        .iter()
+        .zip(DEFAULT_POSITION.iter())
+        .any(|(a, b)| (a - b).abs() > 1e-6);
+    differs.then_some(
+        "this skill has no deployment contract and this robot's deployment HOME is not the          built-in home it would run about",
+    )
+}
+
+/// Joint indices the head low-pass covers: neck_pitch, head_pitch, head_yaw, head_roll.
+const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
+
+/// How recently a request must have arrived, at the end of a chaining skill's window, for
+/// another to start. The prototype chains roulade on "X still held at the window boundary";
+/// here the client holds the button by re-sending the request every tick, so "held" is "a
+/// request landed within the last few ticks". 150 ms is seven ticks — generous against a
+/// dropped packet, far too short to mistake a fresh press for a hold.
+const CHAIN_WINDOW: f64 = 0.15;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tuning {
+    /// Scales raw policy output before it becomes a joint offset. The prototype's current
+    /// alpha default.
+    pub action_scale: f64,
+    /// The standing policy is trained to be applied whole.
+    pub standing_action_scale: f64,
+    /// Standing runs softer, at this fraction of the running gain. `--standing-kp-ratio`.
+    pub standing_gain_ratio: f64,
+    pub gain: u16,
+    /// First-order low-pass on the head joints. `None` is no filtering. The alpha policies
+    /// are trained with 0.5 — it must match training or transfer degrades.
+    pub head_lowpass: Option<f64>,
+    /// Same, for the ten leg joints. Trained with 0.7.
+    pub legs_lowpass: Option<f64>,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            action_scale: 0.9,
+            standing_action_scale: 1.0,
+            standing_gain_ratio: 0.8,
+            gain: 200,
+            head_lowpass: Some(0.5),
+            legs_lowpass: Some(0.7),
+        }
+    }
+}
+
+/// The scripted-skill numbers, resolved per mode by `params` — from the installed set's
+/// manifest where it says, and from the prototype's literals where it does not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillTuning {
+    /// One ground-pick cycle, seconds.
+    pub ground_pick_period: f64,
+    /// The ground pick hands back at this fraction of its cycle — the prototype's cutoff is
+    /// 0.7. Ending at 1.0 replays the reach on the way out.
+    pub ground_pick_end_phase: f64,
+    pub ground_pick_action_scale: f64,
+    /// Gain multiplier while the pick runs.
+    pub ground_pick_gain_ratio: f64,
+    /// How long the sitstand network rises (posture flag 0) before the main policy takes over.
+    /// 1 s is enough on the robot — velstand owns the tail of the rise fine.
+    pub sitstand_rise_s: f64,
+    /// How long the seat takes to settle after the posture flag flips: the ~2 s glide the
+    /// network is trained on. The shutdown sit waits this plus a second before easing into the
+    /// rest pose.
+    pub sitstand_ramp_s: f64,
+    /// The one-shot skills, in priority order — name, duration, whether holding chains, and
+    /// what each changes about the robot while it runs. Config, resolved over the built-ins.
+    pub skills: Vec<robotd_params::SkillDef>,
+}
+
+impl Default for SkillTuning {
+    fn default() -> Self {
+        Self {
+            ground_pick_period: 4.0,
+            ground_pick_end_phase: robotd_params::DEFAULT_GROUND_PICK_END_PHASE,
+            ground_pick_action_scale: 1.0,
+            ground_pick_gain_ratio: 1.0,
+            sitstand_rise_s: robotd_params::DEFAULT_SITSTAND_RISE_S,
+            sitstand_ramp_s: robotd_params::DEFAULT_SITSTAND_RAMP_S,
+            skills: Vec::new(),
+        }
+    }
+}
+
+/// One tick's worth of decisions, for the caller to act on and report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub targets: [f64; NUM_JOINTS],
+    /// Which network drove, as the wire label: `walk`, `stand`, `ground_pick`, `sit`, `rise`,
+    /// or a configured skill's own name.
+    ///
+    /// Borrowed for the fixed set and owned for a skill, whose name comes from config rather
+    /// than from this build — which is the whole point of a skill being config.
+    pub label: std::borrow::Cow<'static, str>,
+    /// What the gain should be for this tick.
+    pub gain: u16,
+    /// A scripted move is mid-flight — the robot is moving regardless of the twist, so
+    /// restarting the daemon now would put it on the floor.
+    pub busy: bool,
+    /// The network that drove is of the mouth family, so `targets[MOUTH_INDEX]` is its output
+    /// and the caller must not overwrite it. `false` is a legacy network, which leaves the mouth
+    /// at home for the caller to drive directly, as it always has.
+    pub drives_mouth: bool,
+}
+
+/// Where the robot is in the sit↔stand cycle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Sit {
+    Up,
+    /// The sitstand network holds the seat (posture flag 1).
+    Sitting,
+    /// The sitstand network rises (posture flag 0) for the remaining seconds, then the
+    /// main policy takes over.
+    Rising {
+        remaining: f64,
+    },
+}
+
+/// A one-shot skill mid-flight.
+#[derive(Debug, Clone, Copy)]
+struct ActiveSkill {
+    /// Index into the resolved skill list, which is also [`Net::Skill`]'s index.
+    index: usize,
+    /// Whether it is doing the thing or coming back from it.
+    phase: SkillPhase,
+    /// Seconds left in this phase.
+    remaining: f64,
+    /// Seconds left during which another request still counts as the button being held.
+    /// Roulade's chaining, generalised: counted down every tick, refreshed by each request
+    /// that lands while the skill runs, and positive at the end of a window means start
+    /// another.
+    chain: f64,
+}
+
+/// Which half of a skill is running.
+///
+/// Most skills only ever have the first. The second exists for a policy that does not end
+/// itself — one that holds until told otherwise — where handing straight back to walk would
+/// give it a robot mid-pose.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SkillPhase {
+    /// Driving `command`, for `duration`.
+    Holding,
+    /// Driving `unwind`, for `unwind_s`, before handing back.
+    Unwinding,
+}
+
+/// Which network drove the robot on the last step, as a policy change needs to know it.
+///
+/// [`Net`] with the skill index replaced by the skill's name, because an index is only meaningful
+/// against one skill list and a change may be about to install another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Driving {
+    Walk,
+    Stand,
+    /// The sitstand network, in motion: rising, or the tick the flag flipped.
+    SitStand,
+    /// The sitstand network holding the seat. Parked, not travelling — the one driving state a
+    /// network can be swapped under without the robot noticing, which is why it is its own
+    /// variant rather than a flag beside `SitStand`.
+    Seated,
+    GroundPick,
+    /// A one-shot skill, by its config name.
+    Skill(String),
+}
+
+impl std::fmt::Display for Driving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Driving::Walk => f.write_str("walk"),
+            Driving::Stand => f.write_str("stand"),
+            Driving::SitStand => f.write_str("sitstand"),
+            Driving::Seated => f.write_str("seated"),
+            Driving::GroundPick => f.write_str("ground_pick"),
+            Driving::Skill(name) => f.write_str(name),
+        }
+    }
+}
+
+pub struct Controller {
+    policy: Policy,
+    tuning: Tuning,
+    skills: SkillTuning,
+    // Rebuilt with every successful controller replacement, never on a tick.
+    loaded_models: std::sync::Arc<serde_json::Value>,
+    /// Raw previous policy output, which the observation feeds back. Raw, not scaled: the
+    /// policy was trained observing its own output, not the actuator command derived from
+    /// it. Shared across every network, as the prototype shares it — in joint order, all 15,
+    /// so it carries across a switch between families: a legacy network reads 14 of them, a
+    /// mouth-family one all 15.
+    last_action: [f32; NUM_JOINTS],
+    /// Previous filtered targets, kept only for the low-pass. `None` until the first tick,
+    /// so the filter starts from reality rather than dragging up from zero.
+    previous: Option<[f64; NUM_JOINTS]>,
+    /// Ground-pick phase, 0..`skills.ground_pick_end_phase`. `None` when inactive.
+    ground_pick: Option<f64>,
+    /// **A running skill switches the fall reflex off**, because `busy()` is what gates the
+    /// limp-fall predictor and any active skill makes it true. That was uncontroversial when
+    /// every one-shot was under a second; a skill configured to hold for ten is a robot with no
+    /// fall reflex for ten seconds, which wants deciding rather than inheriting.
+    ///
+    /// The one-shot skill driving right now: which one, and how long it has left.
+    ///
+    /// One field where there were three, because a kick and a roulade were the same thing
+    /// with different numbers.
+    active: Option<ActiveSkill>,
+    sit: Sit,
+    /// Seconds left of the glide down into the seat after a sit was asked for. The seat is
+    /// `Sit::Sitting` from the first tick, but the robot is still travelling, and standing it
+    /// back up halfway down is one move cut into another.
+    sit_settle: f64,
+    /// Stand up by itself once `sit_settle` runs out — [`Self::settle_then_rise`].
+    auto_rise: bool,
+    /// The network the last [`Self::step`] ran. `None` before the first.
+    last_net: Option<Net>,
+    applied_action_scale: Option<f64>,
+    applied_target_filters: Option<(f64, f64)>,
+    contract_previous: Option<[f64; NUM_JOINTS]>,
+    /// A held pose is converted once the next tick resolves its network and voltage scale.
+    pending_pose: Option<[f64; NUM_JOINTS]>,
+}
+
+impl Controller {
+    #[allow(dead_code)] // Read-only contract APIs are integrated by the later daemon slice.
+    pub fn applied_action_scale(&self) -> Option<f64> {
+        self.applied_action_scale
+    }
+    #[allow(dead_code)]
+    pub fn active_target_filters(&self) -> (f64, f64) {
+        self.applied_target_filters.unwrap_or((
+            self.tuning.head_lowpass.unwrap_or(1.0),
+            self.tuning.legs_lowpass.unwrap_or(1.0),
+        ))
+    }
+    #[allow(dead_code)]
+    pub fn active_uniform_profile(&self) -> bool {
+        self.applied_action_scale.is_some()
+            && self.last_net == Some(Net::Walk)
+            && self
+                .policy
+                .contract(Net::Walk)
+                .is_some_and(|c| c.runtime_execution_profile.is_some())
+    }
+    #[allow(dead_code)] // Existing read-only view, also used by model cache regression tests.
+    /// Fixed slots occupy the root; every user-named skill lives under `skills`.
+    /// This includes built-ins such as `skills.roulade` and names equal to a fixed slot.
+    pub fn loaded_models(&self) -> &serde_json::Value {
+        &self.loaded_models
+    }
+    #[allow(dead_code)]
+    pub fn loaded_models_shared(&self) -> std::sync::Arc<serde_json::Value> {
+        self.loaded_models.clone()
+    }
+    #[allow(dead_code)]
+    pub fn active_model(&self) -> Option<&duck_control::policy::LoadedModel> {
+        self.last_net.and_then(|n| self.policy.loaded_model(n))
+    }
+    pub fn new(policy: Policy, tuning: Tuning, skills: SkillTuning) -> Self {
+        // Skill names are user data and may equal any fixed slot, including "skills".
+        let mut loaded_models = serde_json::json!({"walk":policy.loaded_model(Net::Walk),"stand":policy.loaded_model(Net::Stand),"sitstand":policy.loaded_model(Net::SitStand),"ground_pick":policy.loaded_model(Net::GroundPick),"skills":{}});
+        for (index, skill) in skills.skills.iter().enumerate() {
+            loaded_models["skills"][&skill.name] =
+                serde_json::json!(policy.loaded_model(Net::Skill(index)));
+        }
+        Self {
+            policy,
+            tuning,
+            skills,
+            loaded_models: std::sync::Arc::new(loaded_models),
+            last_action: [0.0; NUM_JOINTS],
+            previous: None,
+            ground_pick: None,
+            active: None,
+            sit: Sit::Up,
+            sit_settle: 0.0,
+            auto_rise: false,
+            last_net: None,
+            applied_action_scale: None,
+            applied_target_filters: None,
+            contract_previous: None,
+            pending_pose: None,
+        }
+    }
+
+    /// The network that drove on the last step, or `None` before there was one.
+    pub fn driving(&self) -> Option<Driving> {
+        Some(match self.last_net? {
+            Net::Walk => Driving::Walk,
+            Net::Stand => Driving::Stand,
+            Net::SitStand if self.sit == Sit::Sitting => Driving::Seated,
+            Net::SitStand => Driving::SitStand,
+            Net::GroundPick => Driving::GroundPick,
+            Net::Skill(index) => Driving::Skill(
+                self.skills
+                    .skills
+                    .get(index)
+                    .map_or_else(|| index.to_string(), |d| d.name.clone()),
+            ),
+        })
+    }
+
+    /// Replica (control.66): the skill that drove on the last step, by name, with its
+    /// `feetech_p` — `None` when the network was not a skill.
+    pub fn driving_skill(&self) -> Option<(&str, Option<u8>)> {
+        match self.last_net? {
+            Net::Skill(index) => self
+                .skills
+                .skills
+                .get(index)
+                .map(|d| (d.name.as_str(), d.params.feetech_p)),
+            _ => None,
+        }
+    }
+
+    /// Pick up where `from` left off.
+    ///
+    /// For a controller built to replace one whose driving network it has *not* changed — a new
+    /// `walk` under a robot that is sitting, a new `stand` under one that is walking. The seat,
+    /// the skill mid-flight, the ground-pick phase, the last action the observation feeds back
+    /// and the low-pass anchor all carry across, so the swap is invisible: the next tick runs the
+    /// same network from the same state, and the replaced one is simply there when it is next
+    /// selected. A fresh controller in its place would start `Sit::Up`, which under a seated
+    /// robot is a stand-up nobody asked for.
+    ///
+    /// The caller has checked that the network driving is unchanged, and that the skill list is
+    /// unchanged if a skill is what is driving — `active` addresses that list by index. The one
+    /// exception is a seated robot, which carries across whatever changed: the seat is a static
+    /// pose on a constant flag, and any sitstand network asked to hold it holds it.
+    pub fn carry_over(&mut self, from: &Controller) {
+        self.policy.carry_over(&from.policy);
+        self.last_action = from.last_action;
+        self.previous = from.previous;
+        self.ground_pick = from.ground_pick;
+        self.active = from.active;
+        self.sit = from.sit;
+        self.sit_settle = from.sit_settle;
+        self.auto_rise = from.auto_rise;
+        self.last_net = from.last_net;
+        self.applied_action_scale = from.applied_action_scale;
+        self.applied_target_filters = from.applied_target_filters;
+        self.contract_previous = from.contract_previous;
+        self.pending_pose = from.pending_pose;
+    }
+
+    /// Reset the feedback state.
+    ///
+    /// Called when the policy is re-enabled, so a robot that sat disabled for a minute does
+    /// not resume with a stale action in its observation and a filter anchored to wherever
+    /// it was before. Recurrent networks also discard their episode memory.
+    pub fn reset(&mut self) {
+        self.policy.reset();
+        self.last_action = [0.0; NUM_JOINTS];
+        self.previous = None;
+        self.contract_previous = None;
+        self.applied_action_scale = None;
+        self.applied_target_filters = None;
+        self.last_net = None;
+        self.pending_pose = None;
+    }
+
+    /// R17 explicitly returning HOME ends the skill as well as its inference episode.
+    /// Ordinary resets after a sensor pause or a policy reload still preserve the seat.
+    #[allow(dead_code)] // The later HOME lifecycle integration calls this explicit reset.
+    pub fn reset_for_home(&mut self) {
+        self.forget();
+    }
+
+    /// The policy was stopped on purpose: end whatever move is in flight, and keep the seat.
+    ///
+    /// A move cut short is not resumed on the next Start — its window would pick up mid-way, on
+    /// a robot that has been standing at home in between. A rise cut short counts as standing,
+    /// since that is where it was going. The seat is kept because the robot is still sitting:
+    /// the caller holds it there, and the next Start hands it back to the sitstand network
+    /// rather than to a gait that would try to walk out of a chair.
+    pub fn stop_moves(&mut self) {
+        self.ground_pick = None;
+        self.active = None;
+        self.sit_settle = 0.0;
+        self.auto_rise = false;
+        if matches!(self.sit, Sit::Rising { .. }) {
+            self.sit = Sit::Up;
+        }
+    }
+
+    /// Forget everything about where the robot was: the seat, any move in flight, and the
+    /// feedback state. For when torque went away — a relax, a servo reboot — and whatever the
+    /// robot was doing before is no longer what it is doing. The next bring-up starts from a
+    /// standing robot's state, as after a boot.
+    pub fn forget(&mut self) {
+        self.reset();
+        self.ground_pick = None;
+        self.active = None;
+        self.sit = Sit::Up;
+        self.sit_settle = 0.0;
+        self.auto_rise = false;
+    }
+
+    /// Why a new move cannot start now, or `None` when it can.
+    ///
+    /// One move at a time, and none from the seat: a kick or a pick from a sitting robot
+    /// throws it over, and one move started inside another hands the second network a robot
+    /// mid-pose it was never trained from.
+    ///
+    /// Each move starts only from the pose it was trained from ([`EntryPose`]). A seated one
+    /// only from a *settled* seat: on the way down the robot is still travelling, and a seat about
+    /// to rise by itself is about to be a stand.
+    fn move_blocked(&self, entry: EntryPose) -> Option<&'static str> {
+        if self.ground_pick.is_some() {
+            return Some("a ground pick is running");
+        }
+        if self.active.is_some() {
+            return Some("a scripted move is already running");
+        }
+        pose_blocks(self.seat(), entry)
+    }
+
+    /// Where the robot is in the sit↔stand cycle, as [`pose_blocks`] needs it — and as the loop
+    /// publishes it, so `robot.do` asks the same question of the same answer.
+    pub fn seat(&self) -> Seat {
+        match self.sit {
+            Sit::Up => Seat::Up,
+            Sit::Rising { .. } => Seat::Rising,
+            // A seat about to rise by itself is already a stand.
+            Sit::Sitting if self.auto_rise => Seat::Rising,
+            Sit::Sitting if self.sit_settle > 0.0 => Seat::SittingDown,
+            Sit::Sitting => Seat::Seated,
+        }
+    }
+
+    pub fn has_sitstand(&self) -> bool {
+        self.policy.has_sitstand()
+    }
+
+    /// How long the policy holds the shutdown sit before the joints ease into the rest pose:
+    /// the seat's settle time, then a second sitting still.
+    pub fn shutdown_sit_secs(&self) -> f64 {
+        self.skills.sitstand_ramp_s + 1.0
+    }
+
+    pub fn is_sitting(&self) -> bool {
+        self.sit == Sit::Sitting
+    }
+
+    /// A scripted move is mid-flight. Sitting itself is not busy — a seated robot is
+    /// parked, not travelling.
+    pub fn busy(&self) -> bool {
+        self.ground_pick.is_some()
+            || self.active.is_some()
+            || matches!(self.sit, Sit::Rising { .. })
+    }
+
+    /// HOME-origin recovery must stop before `step` expires the skill into Walk.
+    #[allow(dead_code)] // The later HOME recovery integration checks its selected window.
+    pub fn skill_has_time(&self, name: &str) -> bool {
+        self.active.is_some_and(|active| {
+            active.remaining > 0.0
+                && self
+                    .skills
+                    .skills
+                    .get(active.index)
+                    .is_some_and(|s| s.name == name)
+        })
+    }
+
+    /// Start a one-shot ground pick. Refused while any other move runs or the robot is
+    /// sitting — see [`Self::move_blocked`]. The prototype let a pick preempt a kick's tail;
+    /// that was a pick starting from a robot on one leg.
+    pub fn start_ground_pick(&mut self) -> Result<(), &'static str> {
+        if !self.policy.has_ground_pick() {
+            return Err("no ground-pick policy loaded");
+        }
+        if let Some(reason) = self.move_blocked(EntryPose::Standing) {
+            return Err(reason);
+        }
+        self.ground_pick = Some(0.0);
+        Ok(())
+    }
+
+    /// Every one-shot skill this robot has, in priority order — what a client may ask for.
+    pub fn skill_names(&self) -> Vec<String> {
+        self.skills
+            .skills
+            .iter()
+            .take(self.policy.skill_count())
+            .map(|skill| skill.name.clone())
+            .collect()
+    }
+
+    /// Start a one-shot skill, or — for a chaining one already running — keep the chain alive.
+    ///
+    /// `Ok(true)` started it; `Ok(false)` refreshed a running one, and the caller should stay
+    /// quiet about that, because a held button lands here fifty times a second.
+    ///
+    /// One move at a time and none from the seat — see [`Self::move_blocked`]. The one thing a
+    /// running skill accepts is a request for itself when it chains: that is the button being
+    /// held, not a second move. The prototype also let a chaining skill preempt a kick's tail or
+    /// roll out of the seat; both were a move started from a pose it was not trained from.
+    ///
+    /// A seated skill starts only from a settled seat, and a standing one only standing. Nothing
+    /// about the seat changes under a seated one: the skill outranks the sitstand network while it
+    /// runs, and when it ends the seat is still the seat, so the sitstand network holds it again.
+    pub fn start_skill(&mut self, index: usize) -> Result<bool, &'static str> {
+        let Some(def) = self.skills.skills.get(index) else {
+            return Err("no such skill on this robot");
+        };
+        let (duration, chains, entry) = (def.duration, def.chain, def.entry_pose);
+        if let Some(reason) = self.contractless_skill_blocked(index) {
+            return Err(reason);
+        }
+
+        if let Some(active) = &mut self.active
+            && active.index == index
+            && chains
+        {
+            active.chain = CHAIN_WINDOW;
+            return Ok(false);
+        }
+        if let Some(reason) = self.move_blocked(entry) {
+            return Err(reason);
+        }
+        self.active = Some(ActiveSkill {
+            index,
+            phase: SkillPhase::Holding,
+            remaining: duration,
+            chain: 0.0,
+        });
+        Ok(true)
+    }
+
+    /// Replica: a skill model with no deployment contract of its own runs about the built-in
+    /// home ([`DEFAULT_POSITION`], the same rule as on the 0.15.1 line). That is only the
+    /// robot's pose while the deployment HOME installed from the walk contract is that home;
+    /// on a robot whose HOME differs the skill would start from a pose it was never told about,
+    /// so it alone is refused. Skills with a contract, and robots without a Feetech deployment
+    /// (where no HOME is installed and [`duck_control::deployment::home`] is the built-in one),
+    /// are unaffected.
+    fn contractless_skill_blocked(&self, index: usize) -> Option<&'static str> {
+        let net = Net::Skill(index);
+        if self.policy.loaded_model(net).is_none() || self.policy.contract(net).is_some() {
+            return None;
+        }
+        contractless_home_blocked(&duck_control::deployment::home())
+    }
+
+    /// Sit if standing, stand if sitting. Refused while any other move runs, mid-rise as the
+    /// prototype refuses it, and on the way down into the seat.
+    pub fn sit_toggle(&mut self) -> Result<&'static str, &'static str> {
+        if self.ground_pick.is_some() {
+            return Err("a ground pick is running");
+        }
+        if self.active.is_some() {
+            return Err("a scripted move is already running");
+        }
+        match self.sit {
+            Sit::Up => {
+                if !self.policy.has_sitstand() {
+                    return Err("no sitstand policy loaded");
+                }
+                self.sit = Sit::Sitting;
+                self.sit_settle = self.skills.sitstand_ramp_s;
+                Ok("sit")
+            }
+            Sit::Sitting if self.sit_settle > 0.0 => Err("still sitting down"),
+            Sit::Sitting => {
+                self.sit = Sit::Rising {
+                    remaining: self.skills.sitstand_rise_s,
+                };
+                Ok("stand")
+            }
+            Sit::Rising { .. } => Err("already standing up"),
+        }
+    }
+
+    /// Engage the sit for the shutdown sequence. The caller owns the timing (sit for a few
+    /// seconds, then cut torque and power off); this just puts the sitstand network in
+    /// charge with the posture flag at 1.
+    pub fn begin_shutdown_sit(&mut self) {
+        self.sit = Sit::Sitting;
+    }
+
+    /// The robot was found sitting as torque came on: it is held where it is, and this is the seat
+    /// it is in. Already settled — it did not just sit down, so standing up is not refused as
+    /// "still sitting down".
+    pub fn enter_seat(&mut self) {
+        self.sit = Sit::Sitting;
+        self.sit_settle = 0.0;
+    }
+
+    /// The robot is not in a seat after all — measured standing as the policy took over: forget
+    /// the one this controller believed in, so the gait rather than the sitstand network drives.
+    pub fn leave_seat(&mut self) {
+        if self.sit == Sit::Sitting {
+            self.sit = Sit::Up;
+        }
+        self.sit_settle = 0.0;
+        self.auto_rise = false;
+    }
+
+    /// The robot was found sitting as the policy took over: settle into the seat with the
+    /// sitstand network for the seat's settle time, then rise, then the gait.
+    ///
+    /// The same sequence as a rise while the robot runs, which is the one that works: there the
+    /// network has held the seat for a while and rises from *its* seat with a warm history. Rising
+    /// on the first tick instead started it cold, from a seat it had not chosen.
+    pub fn settle_then_rise(&mut self) {
+        self.sit = Sit::Sitting;
+        self.sit_settle = self.skills.sitstand_ramp_s;
+        self.auto_rise = true;
+    }
+
+    /// Start the feedback state from a pose the robot is holding rather than from zero.
+    ///
+    /// [`Self::reset`] zeroes the previous action and drops the low-pass anchor, which is right
+    /// for a robot standing at home — a zero action *is* the home pose — and wrong for one held
+    /// anywhere else: the network would observe "I just commanded home" from a seat, and its
+    /// first targets would go out unfiltered. Legacy sitstand uses its scale-1 offset. A
+    /// contract model resolves the inverse mapping on the next step, when its selected home,
+    /// runtime profile and voltage multiplier are known. Both target filters start at the hold.
+    pub fn seed_from_pose(&mut self, pose: &[f64; NUM_JOINTS]) {
+        self.last_action = std::array::from_fn(|j| (pose[j] - DEFAULT_POSITION[j]) as f32);
+        self.previous = Some(*pose);
+        self.contract_previous = Some(*pose);
+        self.pending_pose = Some(*pose);
+    }
+
+    /// One tick.
+    ///
+    /// `body_active` says a client is holding the body-pose mode: the twist is zeroed and
+    /// the standing network drives (by magnitude where it is selectable, forced where it is
+    /// reserved), exactly as the prototype's B-button mode behaves.
+    ///
+    /// `scale_mult` multiplies the action scale — voltage adaptation, 1.0 when off.
+    pub fn step(
+        &mut self,
+        sensors: &duck_control::Sensors,
+        command: &Command,
+        body_active: bool,
+        dt: f64,
+        scale_mult: f64,
+    ) -> Result<Step, PolicyError> {
+        // Failed inference holds in the caller: a previous frame's action mapping
+        // must not be reported as though this attempt produced a new command.
+        self.applied_action_scale = None;
+        self.applied_target_filters = None;
+        // Expire windows first, so a tick after the deadline runs the next thing rather
+        // than one more frame of a finished move — the prototype checks its timers at the
+        // same point relative to inference.
+        // The end of a window is a fork, as the prototype forks a roll: the button still held
+        // — a request landed within the chain window — restarts it, and released hands back.
+        // Only a chaining skill can take the first branch, so a kick still ends when it ends.
+        if let Some(active) = self.active
+            && active.remaining <= 0.0
+        {
+            let def = self.skills.skills.get(active.index);
+            self.active = match active.phase {
+                // A skill that does not end itself comes back first, so walk never inherits a
+                // robot mid-pose. `unwind_s` of zero — the common case — skips straight past.
+                SkillPhase::Holding if def.is_some_and(|d| d.unwind_s > 0.0) => Some(ActiveSkill {
+                    phase: SkillPhase::Unwinding,
+                    remaining: def.map_or(0.0, |d| d.unwind_s),
+                    ..active
+                }),
+                // The end of a window is a fork, as the prototype forks a roll: the button still
+                // held — a request landed within the chain window — restarts it, and released
+                // hands back. Only a chaining skill can take that branch, so a kick still ends
+                // when it ends, and a skill that unwound is finished either way.
+                SkillPhase::Holding | SkillPhase::Unwinding => {
+                    let chains = active.phase == SkillPhase::Holding
+                        && def.is_some_and(|d| d.chain)
+                        && active.chain > 0.0;
+                    if chains {
+                        // A chained replay is a new episode even though Net is unchanged.
+                        self.policy.reset();
+                    }
+                    chains.then(|| ActiveSkill {
+                        phase: SkillPhase::Holding,
+                        remaining: def.map_or(0.0, |d| d.duration),
+                        chain: 0.0,
+                        ..active
+                    })
+                }
+            };
+        }
+        if let Sit::Rising { remaining } = self.sit
+            && remaining <= 0.0
+        {
+            self.sit = Sit::Up;
+        }
+        if self.auto_rise && self.sit == Sit::Sitting && self.sit_settle <= 0.0 {
+            self.auto_rise = false;
+            self.sit = Sit::Rising {
+                remaining: self.skills.sitstand_rise_s,
+            };
+        }
+
+        // Re-encode the command for the active skill and pick the network. The priority chain
+        // is the prototype's, with its three one-shots now one entry: skill > ground pick >
+        // sit/rise > stand-by-magnitude > walk, and the skills themselves ordered by config.
+        let (net, effective, label) = if let Some(active) = self.active {
+            // Head and body are zeroed whatever the phase — every one-shot published so far
+            // declares them unused, and a policy trained with `zero_command_padding` expects
+            // exactly that. Only the twist differs, and for most skills it is zero too, which is
+            // what made the kick and roulade arms the same arm. The mouth command stays live:
+            // every mouth-family env, tricks included, trains on a random mouth command, so a
+            // skill follows `robot.mouth` like the gait does.
+            let def = self.skills.skills.get(active.index);
+            let twist = def.map_or([0.0; 3], |d| match active.phase {
+                SkillPhase::Holding => d.command,
+                SkillPhase::Unwinding => d.unwind,
+            });
+            let label = def.map_or(std::borrow::Cow::Borrowed("skill"), |d| {
+                std::borrow::Cow::Owned(match active.phase {
+                    SkillPhase::Holding => d.name.clone(),
+                    SkillPhase::Unwinding => format!("{}:unwind", d.name),
+                })
+            });
+            let c = Command {
+                twist,
+                mouth: command.mouth,
+                ..Command::default()
+            };
+            (Net::Skill(active.index), c, label)
+        } else if let Some(phase) = self.ground_pick {
+            // The twist slots carry the phase encoding; head and body are zero-padded,
+            // mirroring the training env's `zero_command_padding`. The mouth stays live, so a
+            // client can close the beak on what the pick is reaching for.
+            let angle = std::f64::consts::TAU * phase;
+            let c = Command {
+                twist: [angle.cos(), angle.sin(), 0.0],
+                mouth: command.mouth,
+                ..Command::default()
+            };
+            (Net::GroundPick, c, "ground_pick".into())
+        } else {
+            let mut c = *command;
+            match self.sit {
+                // The posture flag rides the twist vx slot: 1 = sit, 0 = stand. Head and
+                // body slots stay live — the prototype keeps them in the buffer too.
+                Sit::Sitting => {
+                    c.twist = [1.0, 0.0, 0.0];
+                    (Net::SitStand, c, "sit".into())
+                }
+                Sit::Rising { .. } => {
+                    c.twist = [0.0; 3];
+                    (Net::SitStand, c, "rise".into())
+                }
+                Sit::Up => {
+                    if body_active {
+                        c.twist = [0.0; 3];
+                    }
+                    let standing = self.policy.will_stand(c.twist_magnitude())
+                        || (body_active && self.policy.has_standing());
+                    if standing {
+                        (Net::Stand, c, "stand".into())
+                    } else {
+                        (Net::Walk, c, "walk".into())
+                    }
+                }
+            }
+        };
+
+        let contract = self.policy.contract(net);
+        let home = contract.map_or(DEFAULT_POSITION, |c| c.home);
+        let contract_scale = contract.map_or(1.0, |c| c.scale);
+        let training_action_scale = contract.map_or(1.0, |c| c.training_action_scale);
+        let uses_global_scale = contract.is_some_and(|c| c.uses_global_action_scale());
+        let ema_old_weight = contract.map_or(0.0, |c| c.ema_old_weight);
+        let target_filter_passthrough = contract.is_some_and(|c| c.target_filter_passthrough);
+        let unfiltered_joint_walk =
+            net == Net::Walk && contract.is_some_and(|c| c.is_unfiltered_joint_walk());
+        let uniform = if net == Net::Walk {
+            contract
+                .and_then(|c| c.runtime_execution_profile.as_ref())
+                .map(|p| (p.action_scale, p.head_lowpass, p.legs_lowpass))
+        } else {
+            None
+        };
+        // Each roller network owns its exported runtime scale/filter. Crouch's
+        // deployment EMA differs from its unfiltered training data; switching back
+        // to swizzle or spin must immediately recover those models' coefficients.
+        let execution = uniform.or_else(|| contract.and_then(|c| c.roller_execution));
+        if self.last_net != Some(net)
+            && contract.is_some_and(|c| c.roller_execution.is_some())
+            && self.pending_pose.is_none()
+        {
+            self.previous = None;
+            self.contract_previous = None;
+        }
+        let body_padding = contract.is_some_and(|c| c.body_padding);
+        let effective =
+            contract.map_or(effective, |c| c.clamp_command(effective, net == Net::Walk));
+
+        // Scale and gain follow the active state, recomputed every tick. "Standing tuning"
+        // applies whenever the *effective* command is inside the standing threshold and the
+        // standing network exists — which is how a kick window and the sitstand rise end up
+        // at standing gain in the prototype, so they do here too.
+        //
+        // **Never in the seat.** The heuristic is about a robot on its feet; a seated skill's
+        // slow twist (the scoot's 0.05) is not a robot standing still, and without this its gain
+        // would flip with the speed someone typed and jump at the hand-over either way.
+        let seated = self.sit == Sit::Sitting;
+        let standing_tuned = matches!(net, Net::Stand)
+            || (matches!(net, Net::Skill(_) | Net::SitStand)
+                && !seated
+                && self.policy.will_stand(effective.twist_magnitude()));
+        let (scale, gain) = match net {
+            Net::Skill(index) => skill_tuning(
+                &self.tuning,
+                self.skills.skills.get(index).map(|d| &d.params),
+                seated,
+                standing_tuned,
+            ),
+            Net::GroundPick => (
+                self.skills.ground_pick_action_scale,
+                (self.tuning.gain as f64 * self.skills.ground_pick_gain_ratio).round() as u16,
+            ),
+            Net::SitStand => (
+                // The prototype's `start_sit_toggle` pins the scale at 1.0 for the whole
+                // sit/rise cycle.
+                1.0,
+                if standing_tuned {
+                    (self.tuning.gain as f64 * self.tuning.standing_gain_ratio).round() as u16
+                } else {
+                    self.tuning.gain
+                },
+            ),
+            _ if standing_tuned => (
+                if uses_global_scale {
+                    self.tuning.action_scale
+                } else {
+                    self.tuning.standing_action_scale
+                },
+                (self.tuning.gain as f64 * self.tuning.standing_gain_ratio).round() as u16,
+            ),
+            _ => (self.tuning.action_scale, self.tuning.gain),
+        };
+        // The student's declared training mapping remains its no-override baseline.
+        // A separately declared uniform profile is the user's explicit runtime choice:
+        // walking, holding and recovery use the same arithmetic, without a phase gate.
+        let base_scale = execution.map_or_else(
+            || {
+                if unfiltered_joint_walk {
+                    training_action_scale
+                } else {
+                    scale
+                }
+            },
+            |(scale, _, _)| scale,
+        );
+        let (head_filter, legs_filter) = execution.map_or_else(
+            || {
+                if target_filter_passthrough {
+                    (1.0, 1.0)
+                } else {
+                    (
+                        self.tuning.head_lowpass.unwrap_or(1.0),
+                        self.tuning.legs_lowpass.unwrap_or(1.0),
+                    )
+                }
+            },
+            |(_, head, legs)| (head, legs),
+        );
+        let runtime_scale = base_scale * scale_mult;
+        let scale = contract_scale * runtime_scale;
+
+        // The held pose precedes this inference, so use this tick's complete mapping.
+        // Filtered/scaled outputs are never fed back during ordinary operation.
+        let seeded_action = if let Some(pose) = self.pending_pose.filter(|_| contract.is_some()) {
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(PolicyError::Inference(
+                    "cannot seed a held pose with a non-positive action scale".into(),
+                ));
+            }
+            // Joint order, all 15: a legacy observation skips the mouth's, as it always did.
+            let offsets: [f32; NUM_JOINTS] =
+                std::array::from_fn(|j| ((pose[j] - home[j]) / scale) as f32);
+            Some(offsets)
+        } else {
+            None
+        };
+        // The layout is the network's, asked of the network about to run, so a legacy gait and a
+        // mouth-family skill each see their own.
+        let family = self.policy.family(net);
+        let mut observation = Observation::build(
+            family,
+            &sensors.imu,
+            &sensors.positions,
+            &sensors.velocities,
+            &home,
+            seeded_action.as_ref().unwrap_or(&self.last_action),
+            &effective,
+        );
+
+        if body_padding {
+            observation = observation.with_body_padding();
+        }
+        let action = self.policy.infer(&observation, net)?;
+        self.last_net = Some(net);
+        self.pending_pose = None;
+        self.applied_action_scale = Some(runtime_scale);
+        self.applied_target_filters = Some((head_filter, legs_filter));
+
+        // Official 0.23: the action carries its family; a legacy one leaves the mouth's slot
+        // undriven (offset 0, so its target is the home pose) for the loop to drive directly.
+        let (mut targets, drives_mouth) = apply_action_from(&home, &action, scale);
+        self.last_action = feedback(&action, effective.mouth, scale);
+
+        if ema_old_weight > 0.0 {
+            let previous = self.contract_previous.unwrap_or(home);
+            for joint in 0..NUM_JOINTS {
+                targets[joint] =
+                    ema_old_weight * previous[joint] + (1.0 - ema_old_weight) * targets[joint];
+            }
+        }
+        self.contract_previous = Some(targets);
+        if let Some(previous) = self.previous {
+            if head_filter < 1.0 {
+                let alpha = head_filter;
+                for joint in HEAD_JOINTS {
+                    targets[joint] = alpha * targets[joint] + (1.0 - alpha) * previous[joint];
+                }
+            }
+            if legs_filter < 1.0 {
+                let alpha = legs_filter;
+                for (joint, target) in targets.iter_mut().enumerate() {
+                    if HEAD_JOINTS.contains(&joint) || joint == MOUTH_INDEX {
+                        continue;
+                    }
+                    *target = alpha * *target + (1.0 - alpha) * previous[joint];
+                }
+            }
+        }
+        self.previous = Some(targets);
+
+        // Advance the windows, after the tick that used them — the prototype advances its
+        // phase after the motor write.
+        if let Some(phase) = self.ground_pick.as_mut() {
+            *phase += dt / self.skills.ground_pick_period;
+            if *phase >= self.skills.ground_pick_end_phase {
+                self.ground_pick = None;
+            }
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.remaining -= dt;
+            active.chain = (active.chain - dt).max(0.0);
+        }
+        if let Sit::Rising { remaining } = &mut self.sit {
+            *remaining -= dt;
+        }
+        self.sit_settle = (self.sit_settle - dt).max(0.0);
+
+        Ok(Step {
+            targets,
+            label,
+            gain,
+            busy: self.busy(),
+            drives_mouth,
+        })
+    }
+}
+
+/// Test view of a fed-back previous action: the 14 legacy policy slots (the mouth's left out).
+#[cfg(test)]
+pub(crate) fn legacy_slots(joints: &[f32; NUM_JOINTS]) -> [f32; duck_control::obs::ACTION_LEN] {
+    Observation::gather_action(&joints.map(f64::from))
+}
+
+/// Test view of a fed-back previous action as the offsets a legacy policy applies: the mouth 0.
+#[cfg(test)]
+pub(crate) fn legacy_offsets(joints: &[f32; NUM_JOINTS]) -> [f64; NUM_JOINTS] {
+    Observation::scatter_action(&legacy_slots(joints))
+}
+
+/// Test view of a legacy network's output as its 14 raw slots.
+#[cfg(test)]
+pub(crate) fn action_slots(action: &Action) -> [f32; duck_control::obs::ACTION_LEN] {
+    action
+        .as_slice()
+        .try_into()
+        .expect("a legacy network returns 14 actions")
+}
+
+/// Targets from one policy output: home pose plus `scale` times the action, joint by joint, and
+/// whether the mouth's target is the policy's.
+///
+/// A mouth-family action covers all 15 joints and drives the mouth like any other. A legacy
+/// action covers 14: the mouth stays at home here, untouched by any output, for the caller to
+/// drive directly.
+/// Official's entry point, kept for its tests; the replica's loop calls [`apply_action_from`].
+#[cfg(test)]
+pub fn apply_action(action: &Action, scale: f64) -> ([f64; NUM_JOINTS], bool) {
+    apply_action_from(&DEFAULT_POSITION, action, scale)
+}
+
+/// [`apply_action`] about a given home pose: a deployment contract's own home (Feetech), or
+/// [`DEFAULT_POSITION`] when the network has no contract.
+pub fn apply_action_from(
+    home: &[f64; NUM_JOINTS],
+    action: &Action,
+    scale: f64,
+) -> ([f64; NUM_JOINTS], bool) {
+    let (offsets, drives_mouth) = action.joints();
+    (
+        std::array::from_fn(|j| home[j] + scale * offsets[j] as f64),
+        drives_mouth,
+    )
+}
+
+/// The previous action the next observation feeds back, in joint order.
+///
+/// The policy's own output wherever it has one. A legacy network has none for the mouth, and
+/// the slot is only read if a mouth-family network takes over next: it gets the action that
+/// would have put the mouth where it was being asked to be, `mouth` (radians from home) over the
+/// scale — the mouth that network inherits, rather than a mouth it believes it left at home.
+fn feedback(action: &Action, mouth: f64, scale: f64) -> [f32; NUM_JOINTS] {
+    let (mut joints, drives_mouth) = action.joints();
+    if !drives_mouth {
+        joints[MOUTH_INDEX] = if scale.abs() > 1e-6 {
+            (mouth / scale) as f32
+        } else {
+            0.0
+        };
+    }
+    joints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_contractless_skill_is_refused_only_when_the_deployment_home_is_not_the_built_in_one() {
+        assert_eq!(contractless_home_blocked(&DEFAULT_POSITION), None);
+        let mut moved = DEFAULT_POSITION;
+        moved[3] += 0.01;
+        assert!(contractless_home_blocked(&moved).is_some());
+        let mut rounding = DEFAULT_POSITION;
+        rounding[3] += 1e-9;
+        assert_eq!(contractless_home_blocked(&rounding), None);
+    }
+
+    /// Replica (control.66): the skill's own Feetech P is reported for exactly as long as the
+    /// skill drives, its unwind included, and not once the walk has the robot back.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn the_driving_skill_reports_its_feetech_p_through_the_unwind_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let walk_dir = tempfile::tempdir().unwrap();
+        for name in [
+            "policy.onnx",
+            "manifest.json",
+            "deployment-contract.json",
+            "deployment-runtime.json",
+            "deployment-execution.json",
+        ] {
+            std::fs::copy(
+                root.join("policies/walk").join(name),
+                walk_dir.path().join(name),
+            )
+            .unwrap();
+        }
+        let skill = root.join("duck-control/tests/fixtures/feedforward.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: walk_dir.path().join("policy.onnx"),
+                skills: vec![skill],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let def = robotd_params::SkillDef {
+            name: "handstand".into(),
+            duration: 0.04,
+            unwind_s: 0.02,
+            params: robotd_params::SkillOverrides {
+                action_scale: Some(1.0),
+                gain_ratio: None,
+                feetech_p: Some(16),
+            },
+            ..Default::default()
+        };
+        let mut c = Controller::new(
+            policy,
+            Tuning::default(),
+            SkillTuning {
+                skills: vec![def],
+                ..SkillTuning::default()
+            },
+        );
+        let sensors = duck_control::Sensors::default();
+        let command = Command::default();
+        c.step(&sensors, &command, false, 0.02, 1.0).unwrap();
+        assert_eq!(c.driving_skill(), None, "walking");
+        assert_eq!(c.start_skill(0), Ok(true));
+        let mut seen = vec![];
+        for _ in 0..8 {
+            let label = c
+                .step(&sensors, &command, false, 0.02, 1.0)
+                .unwrap()
+                .label
+                .into_owned();
+            seen.push((label, c.driving_skill().map(|(n, p)| (n.to_owned(), p))));
+        }
+        let skill = Some(("handstand".to_owned(), Some(16)));
+        assert!(
+            seen.iter().any(|(l, d)| l == "handstand" && *d == skill),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|(l, d)| l == "handstand:unwind" && *d == skill),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().all(|(l, d)| (l == "walk") == d.is_none()),
+            "{seen:?}"
+        );
+        assert_eq!(seen.last().map(|(l, _)| l.as_str()), Some("walk"));
+    }
+
+    /// A contract-less skill under a contracted walk starts, runs about the built-in home at its
+    /// own scale, and hands back to the walk — the 0.15.1 behaviour Studio's actions rely on.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_contractless_skill_runs_beside_a_contracted_walk() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let walk_dir = tempfile::tempdir().unwrap();
+        for name in [
+            "policy.onnx",
+            "manifest.json",
+            "deployment-contract.json",
+            "deployment-runtime.json",
+            "deployment-execution.json",
+        ] {
+            std::fs::copy(
+                root.join("policies/walk").join(name),
+                walk_dir.path().join(name),
+            )
+            .unwrap();
+        }
+        let skill = root.join("duck-control/tests/fixtures/feedforward.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: walk_dir.path().join("policy.onnx"),
+                skills: vec![skill],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        assert!(policy.contract(Net::Walk).is_some());
+        assert!(policy.contract(Net::Skill(0)).is_none());
+        let def = robotd_params::SkillDef {
+            name: "hop_stable".into(),
+            duration: 0.04,
+            command: [1.0, 0.0, 0.0],
+            unwind_s: 0.02,
+            params: robotd_params::SkillOverrides {
+                action_scale: Some(1.0),
+                gain_ratio: None,
+                feetech_p: None,
+            },
+            ..Default::default()
+        };
+        let mut c = Controller::new(
+            policy,
+            Tuning::default(),
+            SkillTuning {
+                skills: vec![def],
+                ..SkillTuning::default()
+            },
+        );
+        let sensors = duck_control::Sensors::default();
+        let command = Command::default();
+        assert_eq!(c.start_skill(0), Ok(true));
+        let step = c.step(&sensors, &command, false, 0.02, 1.0).unwrap();
+        assert_eq!(step.label, "hop_stable");
+        assert!(step.busy);
+        let mut labels = vec![];
+        for _ in 0..6 {
+            labels.push(
+                c.step(&sensors, &command, false, 0.02, 1.0)
+                    .unwrap()
+                    .label
+                    .into_owned(),
+            );
+        }
+        assert!(
+            labels.iter().any(|l| l == "hop_stable:unwind"),
+            "{labels:?}"
+        );
+        assert_eq!(
+            labels.last().map(String::as_str),
+            Some("walk"),
+            "{labels:?}"
+        );
+        assert!(!c.busy());
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn roller_first_step_keeps_explicit_held_pose_filter_anchors() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../packaging/roller/crouch/policy.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../duck-control/tests/fixtures/feedforward.onnx"),
+                ground_pick: Some(path),
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let home = policy.contract(Net::GroundPick).unwrap().home;
+        let mut c = Controller::new(policy, Tuning::default(), SkillTuning::default());
+        c.start_ground_pick().unwrap();
+        let held = std::array::from_fn(|j| home[j] + 0.13 + j as f64 * 0.01);
+        c.seed_from_pose(&held);
+        let sensors = duck_control::Sensors {
+            positions: held,
+            ..Default::default()
+        };
+        let step = c
+            .step(&sensors, &Command::default(), false, 0.02, 1.1)
+            .unwrap();
+        let offsets = legacy_offsets(&c.last_action);
+        for j in 0..NUM_JOINTS {
+            let alpha = if HEAD_JOINTS.contains(&j) {
+                0.5
+            } else if j == duck_control::model::MOUTH_INDEX {
+                1.0
+            } else {
+                0.7
+            };
+            let expected = alpha * (home[j] + 0.8 * 1.1 * offsets[j]) + (1.0 - alpha) * held[j];
+            assert!(
+                (step.targets[j] - expected).abs() < 1e-9,
+                "held pose anchor for joint {j}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn skill_metadata_names_cannot_overwrite_fixed_policy_slots() {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duck-control/tests/fixtures");
+        for name in [
+            "walk",
+            "stand",
+            "sitstand",
+            "ground_pick",
+            "skills",
+            "roulade",
+        ] {
+            let policy = Policy::load(
+                &duck_control::policy::PolicyPaths {
+                    walk: fixtures.join("lstm.onnx"),
+                    skills: vec![fixtures.join("feedforward.onnx")],
+                    ..Default::default()
+                },
+                0.05,
+            )
+            .unwrap();
+            let walk = serde_json::to_value(policy.loaded_model(Net::Walk)).unwrap();
+            let skill = serde_json::to_value(policy.loaded_model(Net::Skill(0))).unwrap();
+            let c = Controller::new(
+                policy,
+                Tuning::default(),
+                SkillTuning {
+                    skills: vec![robotd_params::SkillDef {
+                        name: name.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                c.loaded_models()["walk"],
+                walk,
+                "fixed walk identity when a skill is named {name}"
+            );
+            assert!(c.loaded_models()["stand"].is_null());
+            assert!(c.loaded_models()["sitstand"].is_null());
+            assert!(c.loaded_models()["ground_pick"].is_null());
+            assert_eq!(
+                c.loaded_models()["skills"][name],
+                skill,
+                "skill identity for {name}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn seeding_contract_pose_uses_selected_home_and_full_runtime_scale() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies/walk");
+        let temporary = tempfile::tempdir().unwrap();
+        for name in [
+            "policy.onnx",
+            "manifest.json",
+            "deployment-contract.json",
+            "deployment-runtime.json",
+            "deployment-execution.json",
+        ] {
+            std::fs::copy(source.join(name), temporary.path().join(name)).unwrap();
+        }
+        let contract_path = temporary.path().join("deployment-contract.json");
+        let mut contract: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&contract_path).unwrap()).unwrap();
+        for joint in contract["model"]["joints"].as_array_mut().unwrap() {
+            if let Some(home) = joint["home_rad"].as_f64() {
+                joint["home_rad"] = serde_json::json!(home + 0.23);
+            }
+        }
+        std::fs::write(&contract_path, serde_json::to_vec(&contract).unwrap()).unwrap();
+        let profile_path = temporary.path().join("deployment-execution.json");
+        let mut profile: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
+        profile["action_scale"] = serde_json::json!(1.3);
+        std::fs::write(profile_path, serde_json::to_vec(&profile).unwrap()).unwrap();
+        let paths = duck_control::policy::PolicyPaths {
+            walk: temporary.path().join("policy.onnx"),
+            ..Default::default()
+        };
+        let mut reference = Policy::load(&paths, 0.05).unwrap();
+        let contract = reference.contract(Net::Walk).unwrap().clone();
+        let mut c = Controller::new(
+            Policy::load(&paths, 0.05).unwrap(),
+            Tuning::default(),
+            SkillTuning::default(),
+        );
+        let pose = std::array::from_fn(|j| contract.home[j] + 0.13 + j as f64 * 0.01);
+        c.seed_from_pose(&pose);
+        let offsets: [f64; NUM_JOINTS] =
+            std::array::from_fn(|j| (pose[j] - contract.home[j]) / (1.3 * 1.1));
+        let previous_action: [f32; NUM_JOINTS] = offsets.map(|v| v as f32);
+        let sensors = duck_control::Sensors {
+            positions: pose,
+            ..Default::default()
+        };
+        let mut obs = Observation::build(
+            duck_control::obs::Family::Legacy,
+            &sensors.imu,
+            &pose,
+            &sensors.velocities,
+            &contract.home,
+            &previous_action,
+            &Command::default(),
+        );
+        if contract.body_padding {
+            obs = obs.with_body_padding();
+        }
+        let expected_action = reference.infer(&obs, Net::Walk).unwrap();
+        let step = c
+            .step(&sensors, &Command::default(), false, 0.02, 1.1)
+            .unwrap();
+        assert_eq!(
+            legacy_slots(&c.last_action),
+            action_slots(&expected_action),
+            "held pose must be inverted in the active model's units"
+        );
+        let offsets = Observation::scatter_action(&action_slots(&expected_action));
+        for j in 0..NUM_JOINTS {
+            let alpha = if HEAD_JOINTS.contains(&j) {
+                0.5
+            } else if j == duck_control::model::MOUTH_INDEX {
+                1.0
+            } else {
+                0.7
+            };
+            let expected =
+                alpha * (contract.home[j] + 1.3 * 1.1 * offsets[j]) + (1.0 - alpha) * pose[j];
+            assert!((step.targets[j] - expected).abs() < 1e-9, "joint {j}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn returning_home_discards_pending_auto_rise_and_all_move_feedback() {
+        let mut c = full_controller();
+        c.settle_then_rise();
+        tick(&mut c, 0.1);
+        c.reset_for_home();
+        assert_eq!(c.sit, Sit::Up);
+        assert_eq!(c.sit_settle, 0.0);
+        assert!(!c.auto_rise);
+        assert!(!c.busy());
+        assert!(c.last_net.is_none());
+        assert!(c.previous.is_none());
+        assert_eq!(c.last_action, [0.0; NUM_JOINTS]);
+        tick(&mut c, 3.5);
+        assert_eq!(c.sit, Sit::Up);
+        assert_eq!(c.last_net, Some(Net::Walk));
+        c.start_skill(1).unwrap();
+        assert!(c.skill_has_time("roulade"));
+        assert!(!c.skill_has_time("kick_left"));
+        tick(&mut c, 0.1);
+        c.reset_for_home();
+        assert!(!c.skill_has_time("roulade"));
+        tick(&mut c, 0.02);
+        assert_eq!(c.last_net, Some(Net::Walk));
+        assert!(!c.busy());
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn cached_model_metadata_refreshes_on_reload_without_changing_active_state() {
+        // Swapping an inactive slot preserves the active network's memory, but
+        // must publish the replacement slot's identity rather than an old cache.
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duck-control/tests/fixtures");
+        let make = |stand: &str| {
+            Controller::new(
+                Policy::load(
+                    &duck_control::policy::PolicyPaths {
+                        walk: fixtures.join("lstm.onnx"),
+                        stand: Some(fixtures.join(stand)),
+                        ..Default::default()
+                    },
+                    0.05,
+                )
+                .unwrap(),
+                Tuning::default(),
+                SkillTuning::default(),
+            )
+        };
+        let mut old = make("feedforward.onnx");
+        let sensors = duck_control::Sensors::default();
+        let command = Command {
+            twist: [0.3, 0.0, 0.0],
+            ..Default::default()
+        };
+        let before = old.loaded_models().clone();
+        let shared_before = old.loaded_models_shared();
+        assert_eq!(shared_before.as_ref(), &before);
+        old.step(&sensors, &command, false, 0.02, 1.0).unwrap();
+        assert_eq!(old.loaded_models(), &before);
+        assert!(std::sync::Arc::ptr_eq(
+            &shared_before,
+            &old.loaded_models_shared()
+        ));
+        assert!(std::ptr::eq(
+            old.active_model().unwrap(),
+            old.policy.loaded_model(Net::Walk).unwrap()
+        ));
+        let mut replacement = make("lstm_changed.onnx");
+        replacement.carry_over(&old);
+        let after = replacement.loaded_models().clone();
+        assert!(!std::sync::Arc::ptr_eq(
+            &shared_before,
+            &replacement.loaded_models_shared()
+        ));
+        assert_eq!(after["walk"], before["walk"]);
+        assert_ne!(after["stand"]["sha256"], before["stand"]["sha256"]);
+        assert_eq!(
+            after["stand"]["path"],
+            serde_json::json!(fixtures.join("lstm_changed.onnx"))
+        );
+        assert!(after["sitstand"].is_null() && after["ground_pick"].is_null());
+        assert_eq!(
+            old.step(&sensors, &command, false, 0.02, 1.0)
+                .unwrap()
+                .targets,
+            replacement
+                .step(&sensors, &command, false, 0.02, 1.0)
+                .unwrap()
+                .targets
+        );
+        replacement.reset_for_home();
+        assert!(replacement.active_model().is_none());
+        assert_eq!(replacement.loaded_models(), &after);
+    }
+
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn recurrent_memory_resets_with_controller_feedback() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../duck-control/tests/fixtures/lstm.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: path,
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let mut controller = Controller::new(policy, Tuning::default(), SkillTuning::default());
+        let sensors = duck_control::Sensors::default();
+        let command = Command::default();
+        let first = controller
+            .step(&sensors, &command, false, 0.02, 1.0)
+            .unwrap()
+            .targets;
+        let next = controller
+            .step(&sensors, &command, false, 0.02, 1.0)
+            .unwrap()
+            .targets;
+        assert_ne!(first, next);
+        controller.reset();
+        assert_eq!(
+            first,
+            controller
+                .step(&sensors, &command, false, 0.02, 1.0)
+                .unwrap()
+                .targets
+        );
+    }
+
+    /// **The pose rule, every case**, without a network — so CI covers what the ignored
+    /// controller tests cover on a machine with ONNX Runtime.
+    #[test]
+    fn pose_blocks_every_seat_and_entry() {
+        use EntryPose::{Seated, Standing};
+        let cases = [
+            (Seat::Up, Standing, None),
+            (Seat::Up, Seated, Some(STANDING)),
+            (Seat::SittingDown, Standing, Some(SITTING)),
+            (Seat::SittingDown, Seated, Some("still sitting down")),
+            (Seat::Seated, Standing, Some(SITTING)),
+            (Seat::Seated, Seated, None),
+            (Seat::Rising, Standing, Some("the robot is standing up")),
+            (Seat::Rising, Seated, Some("the robot is standing up")),
+        ];
+        for (seat, entry, expected) in cases {
+            assert_eq!(pose_blocks(seat, entry), expected, "{seat:?} / {entry:?}");
+        }
+    }
+
+    /// The byte the loop publishes reads back as the seat it was, and `sitting` on the wire is
+    /// the seat or the way into it.
+    #[test]
+    fn a_seat_survives_the_byte_and_says_whether_it_sits() {
+        for seat in [Seat::Up, Seat::SittingDown, Seat::Seated, Seat::Rising] {
+            assert_eq!(Seat::from_u8(seat.as_u8()), seat);
+        }
+        assert!(Seat::SittingDown.is_sitting() && Seat::Seated.is_sitting());
+        assert!(!Seat::Up.is_sitting() && !Seat::Rising.is_sitting());
+    }
+
+    /// **A seated skill runs at the seat's tuning, whatever its twist**: scale 1.0 and full gain,
+    /// what the sitstand network holds the seat at — not the standing heuristic, which would make
+    /// the scoot's gain depend on the speed someone typed. Its own overrides still win.
+    #[test]
+    fn a_seated_skill_runs_at_the_seats_tuning() {
+        let t = Tuning::default();
+        assert_eq!(skill_tuning(&t, None, true, false), (1.0, 200));
+        // Standing, unchanged: standing tuning inside the threshold, the gait's outside it.
+        assert_eq!(skill_tuning(&t, None, false, true), (1.0, 160));
+        assert_eq!(skill_tuning(&t, None, false, false), (0.9, 200));
+        let own = robotd_params::SkillOverrides {
+            action_scale: Some(0.8),
+            gain_ratio: Some(0.5),
+            feetech_p: None,
+        };
+        assert_eq!(skill_tuning(&t, Some(&own), true, false), (0.8, 100));
+        assert_eq!(skill_tuning(&t, Some(&own), false, true), (0.8, 100));
+    }
+
+    /// The prototype's **current alpha configuration** — its built-in defaults, which the
+    /// installer deliberately passes no flags to override. The filters are ON at the values
+    /// the policies are trained with; changing any of these silently changes how the robot
+    /// moves relative to the thing it replaces.
+    #[test]
+    fn the_defaults_match_the_prototype() {
+        let t = Tuning::default();
+        assert_eq!(t.action_scale, 0.9);
+        assert_eq!(t.standing_action_scale, 1.0);
+        assert_eq!(t.standing_gain_ratio, 0.8);
+        assert_eq!(
+            t.head_lowpass,
+            Some(0.5),
+            "trained with ACTION_LOW_PASS_HEAD_ALPHA"
+        );
+        assert_eq!(
+            t.legs_lowpass,
+            Some(0.7),
+            "trained with ACTION_LOW_PASS_LEG_ALPHA"
+        );
+
+        let s = SkillTuning::default();
+        assert_eq!(s.ground_pick_period, 4.0);
+        assert_eq!(s.ground_pick_end_phase, 0.7);
+        assert_eq!(s.ground_pick_action_scale, 1.0);
+        assert_eq!(s.ground_pick_gain_ratio, 1.0);
+        assert_eq!(s.sitstand_rise_s, 1.0);
+        assert_eq!(s.sitstand_ramp_s, 2.0);
+        // The one-shots' numbers live with the skills now — `robotd_params` owns the built-in
+        // three and asserts their durations, and this struct simply carries the resolved list.
+        assert!(
+            s.skills.is_empty(),
+            "a bare tuning has no skills of its own"
+        );
+    }
+
+    /// Standing must drop the gain. Running the standing policy at walking stiffness is a
+    /// visibly different robot, and the ratio is the prototype's.
+    #[test]
+    fn standing_softens_the_gain() {
+        let t = Tuning::default();
+        let standing_gain = (t.gain as f64 * t.standing_gain_ratio).round() as u16;
+        assert_eq!(standing_gain, 160);
+        assert!(standing_gain < t.gain);
+    }
+
+    /// The ground pick ends at 70% of its cycle — ending at 100% replays the reach on the
+    /// way out, which is the prototype bug the 0.7 cutoff fixed there. The cutoff and the rise
+    /// come from the set's manifest now; these are what a board with no manifest gets.
+    #[test]
+    fn the_ground_pick_cutoff_is_the_prototypes() {
+        assert_eq!(robotd_params::DEFAULT_GROUND_PICK_END_PHASE, 0.7);
+        assert_eq!(robotd_params::DEFAULT_SITSTAND_RISE_S, 1.0);
+    }
+
+    /// A controller with every slot loaded — the feedforward fixture stands in for each net, which
+    /// is all the gating needs — and three skills: a kick that does not chain, a roll that does,
+    /// and a scoot that starts seated.
+    fn full_controller() -> Controller {
+        let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../duck-control/tests/fixtures/feedforward.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: net.clone(),
+                sitstand: Some(net.clone()),
+                ground_pick: Some(net.clone()),
+                skills: vec![net.clone(), net.clone(), net],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let skill = |name: &str, duration: f64, chain: bool| robotd_params::SkillDef {
+            name: name.to_owned(),
+            duration,
+            chain,
+            ..Default::default()
+        };
+        Controller::new(
+            policy,
+            Tuning::default(),
+            SkillTuning {
+                skills: vec![
+                    skill("kick_left", 0.5, false),
+                    skill("roulade", 1.0, true),
+                    robotd_params::SkillDef {
+                        entry_pose: EntryPose::Seated,
+                        ..skill("scoot", 1.0, false)
+                    },
+                ],
+                ..SkillTuning::default()
+            },
+        )
+    }
+
+    fn tick(controller: &mut Controller, seconds: f64) {
+        let sensors = duck_control::Sensors::default();
+        for _ in 0..(seconds / 0.02).round() as usize {
+            controller
+                .step(&sensors, &Command::default(), false, 0.02, 1.0)
+                .unwrap();
+        }
+    }
+
+    /// **Nothing starts from the seat but standing up.** A kick or a pick from a sitting robot
+    /// throws it over.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_seated_robot_refuses_every_move_but_standing_up() {
+        let mut c = full_controller();
+        assert_eq!(c.sit_toggle(), Ok("sit"));
+        tick(&mut c, 3.0);
+        assert!(c.is_sitting());
+
+        assert!(c.start_ground_pick().is_err());
+        assert!(c.start_skill(0).is_err(), "no kick from the seat");
+        assert!(c.start_skill(1).is_err(), "no roll out of the seat either");
+        assert!(c.is_sitting() && !c.busy(), "and the seat is untouched");
+
+        assert_eq!(c.sit_toggle(), Ok("stand"));
+        assert!(c.start_ground_pick().is_err(), "not while it rises");
+        tick(&mut c, 1.1);
+        assert_eq!(c.start_ground_pick(), Ok(()), "standing again, it may");
+    }
+
+    /// **A seated skill starts from a settled seat and ends in it.** Not on the way down, and the
+    /// seat is the seat again afterwards — the sitstand network holds it, and standing up is still
+    /// the sit toggle's.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_seated_skill_runs_from_the_seat_and_hands_it_back() {
+        let mut c = full_controller();
+        assert_eq!(c.sit_toggle(), Ok("sit"));
+        tick(&mut c, 1.0);
+        assert!(c.start_skill(2).is_err(), "not while still sitting down");
+        tick(&mut c, 2.0);
+
+        assert_eq!(c.start_skill(2), Ok(true), "from the settled seat");
+        assert!(
+            c.start_skill(0).is_err(),
+            "and it is still one move at a time"
+        );
+        assert!(c.sit_toggle().is_err(), "no standing up out of it");
+        tick(&mut c, 0.1);
+        assert_eq!(c.driving(), Some(Driving::Skill("scoot".into())));
+        assert!(c.is_sitting() && c.busy());
+
+        tick(&mut c, 1.0);
+        assert!(!c.busy(), "it has ended");
+        assert_eq!(c.driving(), Some(Driving::Seated), "back in the seat");
+        assert!(c.start_skill(0).is_err(), "which still refuses a kick");
+        assert_eq!(c.sit_toggle(), Ok("stand"));
+    }
+
+    /// **A seated skill is refused standing**, the mirror of a kick refused from the seat: a
+    /// standing robot is the pose it was never trained from. Mid-rise too.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_seated_skill_is_refused_standing() {
+        let mut c = full_controller();
+        assert_eq!(c.start_skill(2), Err(STANDING));
+        assert!(!c.busy());
+
+        c.enter_seat();
+        assert_eq!(c.sit_toggle(), Ok("stand"));
+        assert!(c.start_skill(2).is_err(), "not while it rises");
+    }
+
+    /// The glide down into the seat is a move too: standing up halfway down is refused.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn sitting_down_cannot_be_cut_short() {
+        let mut c = full_controller();
+        assert_eq!(c.sit_toggle(), Ok("sit"));
+        tick(&mut c, 1.0);
+        assert!(c.sit_toggle().is_err());
+        tick(&mut c, 1.1);
+        assert_eq!(c.sit_toggle(), Ok("stand"));
+    }
+
+    /// **One move at a time.** No kick inside a pick, no pick inside a kick, no sit inside
+    /// either, and a chaining skill no longer preempts a kick's tail.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_move_in_flight_blocks_every_other() {
+        let mut c = full_controller();
+        assert_eq!(c.start_ground_pick(), Ok(()));
+        assert!(c.start_skill(0).is_err(), "no kick during a pick");
+        assert!(c.sit_toggle().is_err(), "no sit during a pick");
+        tick(&mut c, 3.0);
+        assert!(!c.busy(), "the pick has ended");
+
+        assert_eq!(c.start_skill(0), Ok(true));
+        assert!(c.start_ground_pick().is_err(), "no pick during a kick");
+        assert!(c.start_skill(1).is_err(), "no roll cutting into a kick");
+        assert!(c.sit_toggle().is_err(), "no sit during a kick");
+        tick(&mut c, 0.6);
+
+        // The held button is still the held button: a chaining skill refreshes itself.
+        assert_eq!(c.start_skill(1), Ok(true));
+        assert_eq!(c.start_skill(1), Ok(false), "a hold, not a second move");
+    }
+
+    /// A seat found at torque-on is already settled: it refuses moves like any seat, and stands
+    /// up at once rather than as "still sitting down".
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_seat_found_at_torque_on_is_settled() {
+        let mut c = full_controller();
+        c.enter_seat();
+        assert!(c.is_sitting());
+        assert!(c.start_ground_pick().is_err(), "no pick from it");
+        assert_eq!(c.sit_toggle(), Ok("stand"), "no settle to wait out");
+    }
+
+    /// Found sitting at the start: it sits (settles) first, refusing everything meanwhile, then
+    /// rises by itself and ends standing.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_seat_found_at_the_start_settles_then_rises_by_itself() {
+        let mut c = full_controller();
+        c.settle_then_rise();
+        tick(&mut c, 1.0);
+        assert!(c.is_sitting(), "still settling");
+        assert!(c.sit_toggle().is_err(), "no toggling mid-settle");
+        tick(&mut c, 1.1);
+        assert!(!c.is_sitting() && c.busy(), "rising by itself");
+        tick(&mut c, 1.1);
+        assert!(!c.is_sitting() && !c.busy(), "standing: the gait has it");
+    }
+
+    /// **The applier follows the action's family.** Fifteen outputs drive every joint, the mouth
+    /// at index 9 among them; fourteen skip the mouth — every joint after it moves up one — and
+    /// leave it at home, whatever the outputs say, for the loop to drive directly.
+    #[test]
+    fn the_applier_maps_15_actions_with_the_mouth_and_14_around_it() {
+        let scale = 0.5;
+        let mouth: [f32; 15] = std::array::from_fn(|i| i as f32 + 1.0);
+        let (targets, drives_mouth) = apply_action(&Action::from(mouth), scale);
+        assert!(drives_mouth);
+        for j in 0..NUM_JOINTS {
+            let want = DEFAULT_POSITION[j] + scale * (j as f64 + 1.0);
+            assert!((targets[j] - want).abs() < 1e-9, "joint {j}");
+        }
+        assert!(
+            (targets[MOUTH_INDEX] - 5.0).abs() < 1e-9,
+            "the mouth is applied"
+        );
+
+        let legacy: [f32; 14] = std::array::from_fn(|i| i as f32 + 1.0);
+        let (targets, drives_mouth) = apply_action(&Action::from(legacy), scale);
+        assert!(!drives_mouth);
+        assert_eq!(
+            targets[MOUTH_INDEX], DEFAULT_POSITION[MOUTH_INDEX],
+            "no output reaches the mouth"
+        );
+        assert!((targets[8] - (DEFAULT_POSITION[8] + scale * 9.0)).abs() < 1e-9);
+        assert!((targets[10] - (DEFAULT_POSITION[10] + scale * 10.0)).abs() < 1e-9);
+        assert!((targets[14] - (DEFAULT_POSITION[14] + scale * 14.0)).abs() < 1e-9);
+    }
+
+    /// The previous action fed back is the policy's own output wherever it has one. A legacy
+    /// network has none for the mouth; the slot carries the action that would have put the mouth
+    /// where it was asked to be, so a mouth-family network taking over inherits that mouth.
+    #[test]
+    fn the_feedback_carries_the_mouth_across_a_family_switch() {
+        let legacy = Action::from([1.0f32; 14]);
+        let fed = feedback(&legacy, 0.3, 0.5);
+        assert!((fed[MOUTH_INDEX] - 0.6).abs() < 1e-6);
+        assert!(
+            fed.iter()
+                .enumerate()
+                .all(|(j, v)| j == MOUTH_INDEX || *v == 1.0)
+        );
+        assert_eq!(
+            feedback(&legacy, 0.3, 0.0)[MOUTH_INDEX],
+            0.0,
+            "no scale, no division"
+        );
+
+        let mouth: [f32; 15] = std::array::from_fn(|i| i as f32);
+        assert_eq!(
+            feedback(&Action::from(mouth), 0.3, 0.5),
+            mouth,
+            "its own output"
+        );
+    }
+
+    /// A legacy walk and a mouth-family stand in one controller — the swap the runtime does every
+    /// time the stick returns to zero. The mouth command reaches `obs[64]` only for the mouth
+    /// network (its fixture's action 9 *is* `obs[64]`), that network drives the mouth servo, and
+    /// the legacy one hands the mouth back to the loop: the same command, only who applies it
+    /// changes.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn each_family_applies_the_mouth_its_own_way_and_a_switch_keeps_the_command() {
+        let fixture = |name: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../duck-control/tests/fixtures/{name}.onnx"))
+        };
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: fixture("feedforward"),
+                stand: Some(fixture("feedforward_mouth")),
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let tuning = Tuning {
+            head_lowpass: None,
+            legs_lowpass: None,
+            ..Tuning::default()
+        };
+        let mut c = Controller::new(policy, tuning, SkillTuning::default());
+        let sensors = duck_control::Sensors::default();
+        let walking = Command {
+            twist: [0.3, 0.0, 0.0],
+            mouth: 0.4,
+            ..Command::default()
+        };
+        let standing = Command {
+            twist: [0.0; 3],
+            ..walking
+        };
+
+        let step = c.step(&sensors, &walking, false, 0.02, 1.0).unwrap();
+        assert!(
+            !step.drives_mouth,
+            "the legacy walk leaves the mouth to the loop"
+        );
+        assert_eq!(step.targets[MOUTH_INDEX], DEFAULT_POSITION[MOUTH_INDEX]);
+
+        let step = c.step(&sensors, &standing, false, 0.02, 1.0).unwrap();
+        assert_eq!(step.label, "stand");
+        assert!(step.drives_mouth, "the mouth-family stand drives it");
+        let want = DEFAULT_POSITION[MOUTH_INDEX] + tuning.standing_action_scale * 0.4;
+        assert!(
+            (step.targets[MOUTH_INDEX] - want).abs() < 1e-6,
+            "the command reached obs[64] and action 9 reached the servo: {}",
+            step.targets[MOUTH_INDEX]
+        );
+
+        // Out of range, the command the network sees is clamped to the mouth's travel.
+        let wide = Command {
+            mouth: 5.0,
+            ..standing
+        };
+        let step = c.step(&sensors, &wide, false, 0.02, 1.0).unwrap();
+        let want = tuning.standing_action_scale * duck_control::model::MOUTH_OPEN;
+        assert!((step.targets[MOUTH_INDEX] - want).abs() < 1e-6);
+
+        let step = c.step(&sensors, &walking, false, 0.02, 1.0).unwrap();
+        assert!(!step.drives_mouth, "and back: the loop has the mouth again");
+    }
+
+    /// **Skills and the ground pick follow the live mouth command.** Every mouth-family env,
+    /// tricks and the pick included, trains on a random mouth command — and a pick has to be able
+    /// to close the beak on what it reaches for. Head and body stay zero-padded; only the mouth
+    /// passes through. The fixture's action 9 is `obs[64]`, so the mouth target moves with the
+    /// command, in proportion, at whatever scale the move runs at.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn skills_and_the_ground_pick_follow_the_live_mouth_command() {
+        let net = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../duck-control/tests/fixtures/feedforward_mouth.onnx");
+        let policy = Policy::load(
+            &duck_control::policy::PolicyPaths {
+                walk: net.clone(),
+                ground_pick: Some(net.clone()),
+                skills: vec![net],
+                ..Default::default()
+            },
+            0.05,
+        )
+        .unwrap();
+        let tuning = Tuning {
+            head_lowpass: None,
+            legs_lowpass: None,
+            ..Tuning::default()
+        };
+        let mut c = Controller::new(
+            policy,
+            tuning,
+            SkillTuning {
+                skills: vec![robotd_params::SkillDef {
+                    name: "trick".into(),
+                    duration: 1.0,
+                    ..Default::default()
+                }],
+                ..SkillTuning::default()
+            },
+        );
+        let sensors = duck_control::Sensors::default();
+        let with_mouth = |mouth: f64| Command {
+            head: [0.3; 4],
+            mouth,
+            ..Command::default()
+        };
+        let check = |c: &mut Controller, label: &str| {
+            let open = c
+                .step(&sensors, &with_mouth(0.3), false, 0.02, 1.0)
+                .unwrap();
+            let shut = c
+                .step(&sensors, &with_mouth(-0.05), false, 0.02, 1.0)
+                .unwrap();
+            assert!(open.label.starts_with(label) && shut.label.starts_with(label));
+            assert!(open.drives_mouth && shut.drives_mouth);
+            let (a, b) = (open.targets[MOUTH_INDEX], shut.targets[MOUTH_INDEX]);
+            assert!(
+                a > 0.0 && b < 0.0,
+                "{label}: the mouth follows the command: {a}, {b}"
+            );
+            assert!((a / 0.3 - b / -0.05).abs() < 1e-6, "{label}: in proportion");
+        };
+        c.start_ground_pick().unwrap();
+        check(&mut c, "ground_pick");
+        c.forget();
+        assert_eq!(c.start_skill(0), Ok(true));
+        check(&mut c, "trick");
+    }
+
+    /// Seeding from a pose makes the previous action the offset that pose is from home.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn seeding_from_a_pose_sets_the_previous_action() {
+        let mut c = full_controller();
+        let mut pose = DEFAULT_POSITION;
+        pose[3] += 1.0;
+        c.seed_from_pose(&pose);
+        assert_eq!(c.previous, Some(pose));
+        assert!((c.last_action[3] - 1.0).abs() < 1e-6);
+        assert!(
+            c.last_action
+                .iter()
+                .enumerate()
+                .all(|(i, a)| i == 3 || *a == 0.0)
+        );
+    }
+
+    /// A deliberate stop keeps the seat and drops the move in flight; a reset forgets both.
+    #[test]
+    #[ignore = "requires ONNX Runtime >= 1.23"]
+    fn a_stop_keeps_the_seat_and_a_reset_forgets_it() {
+        let mut c = full_controller();
+        assert_eq!(c.sit_toggle(), Ok("sit"));
+        tick(&mut c, 3.0);
+        c.stop_moves();
+        assert!(c.is_sitting(), "still sitting after a stop");
+
+        c.forget();
+        assert!(!c.is_sitting(), "a reset forgets the seat");
+        assert_eq!(c.start_ground_pick(), Ok(()), "and moves are allowed again");
+
+        c.stop_moves();
+        assert!(
+            !c.busy(),
+            "a stop ends the pick rather than resuming it later"
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "migration_joint_uniform_tests.rs"]
+mod migration_joint_uniform_tests;
+
+#[cfg(test)]
+#[path = "migration_unfiltered_skill_tests.rs"]
+mod migration_unfiltered_skill_tests;

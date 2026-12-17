@@ -1,0 +1,2 @@
+# Preserve immutable test fixture bytes and their provenance hashes across hosts.
+** -text
