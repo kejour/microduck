@@ -621,6 +621,7 @@ pub(crate) mod tests {
                 }),
                 frames: None,
                 skeleton: Vec::new(),
+                power: None,
             })),
             bus: Some(Bus {
                 port: Arc::from("/dev/ttyS1"),

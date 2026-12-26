@@ -172,7 +172,7 @@ async fn fake_daemon_serves_replica_api73_legacy_routes_and_binary_raw_on_privat
     .unwrap();
     let mut stream = BufReader::new(stream);
     stream.get_mut().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"api_version\":44}}\n").await.unwrap();
-    assert_eq!(reply(&mut stream).await["result"]["api_version"], 73);
+    assert_eq!(reply(&mut stream).await["result"]["api_version"], 74);
     stream
         .get_mut()
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"robot.health\"}\n")
@@ -211,7 +211,7 @@ async fn fake_daemon_serves_replica_api73_legacy_routes_and_binary_raw_on_privat
         )
         .await
         .unwrap();
-    assert_eq!(reply(&mut raw).await["result"]["api_version"], 73);
+    assert_eq!(reply(&mut raw).await["result"]["api_version"], 74);
     let length = tokio::time::timeout(Duration::from_secs(3), raw.read_u32_le())
         .await
         .unwrap()

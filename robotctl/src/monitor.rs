@@ -1332,7 +1332,7 @@ impl PadView {
             return None;
         }
         let mean = window.iter().sum::<u64>() as f64 / window.len() as f64;
-        (mean > 0.0).then(|| 1_000.0 / mean)
+        (mean > 0.0).then_some(1_000.0 / mean)
     }
 
     /// How long since a report, and what that silence means.
@@ -2343,9 +2343,9 @@ impl View {
     /// **Two classes of content, not one row of equals.** The charge and anything wrong are
     /// *said* — drawn whatever the width, and clipped by the terminal if it comes to that,
     /// because a clipped sentence is one somebody can go and finish in `robotctl health` while a
-    /// dropped one is an alarm nobody knows fired. The temperatures are trimmings: drawn only
-    /// when they fit whole, and abandoned at the first one that does not, because half a number
-    /// is not a smaller number — ` · cpu 5` is a lie about a board at 52 °C.
+    /// dropped one is an alarm nobody knows fired. The power estimate and the temperatures are
+    /// trimmings: drawn only when they fit whole, and abandoned at the first one that does not,
+    /// because half a number is not a smaller number — ` · cpu 5` is a lie about a board at 52 °C.
     fn power(&self, width: u16) -> Line<'static> {
         let Some(health) = self.health.as_ref() else {
             // Two absences, and they are different: nothing has answered yet, versus something
@@ -2497,6 +2497,13 @@ impl View {
             && capped.is_none()
         {
             trimmings.push(Span::raw(format!(" · cpu {cpu:.0} °C")));
+        }
+        // The servo-bus estimate, from the currents the bus already reports and the pack
+        // voltage. Last among the trimmings: a narrow terminal keeps the temperatures, which
+        // say whether something is about to be damaged, and drops this first. The full reading
+        // (current as well as watts) is on every line of `robotctl monitor --json`.
+        if let Some(power) = self.latest.as_ref().and_then(|s| s.power.as_ref()) {
+            trimmings.push(Span::raw(format!(" · servo {:.2} W", power.servo_w)));
         }
 
         // The label is nine columns, like `limits`, `head` and `odom` above it.
@@ -3972,6 +3979,22 @@ mod tests {
         assert!(!screen.contains("throttled"), "{screen}");
     }
 
+    /// The power row shows the servo-bus estimate once it arrives, and leaves it off for a
+    /// `robotd` that predates it rather than printing a plausible-looking zero.
+    #[test]
+    fn the_frame_shows_the_servo_power_estimate() {
+        let mut state = a_state();
+        state.power = Some(proto::ServoPowerState {
+            current_ma: 420.0,
+            servo_w: 3.12,
+        });
+        let screen = draw_with_health(140, 32, &state, a_health());
+        assert!(screen.contains("servo 3.12 W"), "{screen}");
+
+        let screen = draw_with_health(140, 32, &a_state(), a_health());
+        assert!(!screen.contains(" · servo "), "{screen}");
+    }
+
     /// A board wound down to 408 MHz says so on the row, short form. The temperature alone
     /// reads as a warm robot, and the reason a duck on a hot board walks badly is that it is
     /// running at under a quarter of its clock — which is a fact somebody watching the robot
@@ -4247,6 +4270,36 @@ mod tests {
         let wide = text(140);
         assert!(wide.contains("motors 41 °C"), "{wide}");
         assert!(wide.contains("cpu 52 °C"), "{wide}");
+    }
+
+    /// The watts come last among the trimmings, so a narrow terminal keeps the temperatures
+    /// that say whether something is about to be damaged and drops the power estimate first.
+    #[test]
+    fn the_power_estimate_is_dropped_before_the_temperatures() {
+        let mut state = a_state();
+        state.power = Some(proto::ServoPowerState {
+            current_ma: 420.0,
+            servo_w: 3.12,
+        });
+        let mut view = View::new(20, None);
+        assert!(view.absorb(Update::State(Box::new(state))).is_ok());
+        assert!(view.absorb(Update::Health(Box::new(a_health()))).is_ok());
+
+        let text = |width: u16| -> String {
+            view.power(width)
+                .spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect()
+        };
+
+        let narrow = text(80);
+        assert!(narrow.contains("motors 41 °C"), "{narrow}");
+        assert!(narrow.contains("cpu 52 °C"), "{narrow}");
+        assert!(!narrow.contains("servo"), "{narrow}");
+
+        let wide = text(140);
+        assert!(wide.contains("servo 3.12 W"), "{wide}");
     }
 
     /// The answer is matched by its id, so a reply to something else on the connection cannot be
@@ -5300,6 +5353,7 @@ mod tests {
             frames: None,
             skeleton: Vec::new(),
             hearing: None,
+            power: None,
         }
     }
 }

@@ -167,6 +167,15 @@ const HOME_RAMP: Duration = Duration::from_secs(2);
 /// `microduck_runtime`.
 const BATTERY_EMA_ALPHA: f64 = 0.1;
 
+/// Smoothing on the summed servo current reported by the tick's `sync_read`.
+///
+/// At 50 Hz, α = 0.2 is a ~100 ms time constant: long enough that a single step's current
+/// spike does not dominate the five-minute summary, short enough that a change of gait or
+/// posture shows up within a few ticks. This is *servo-bus* current only — the SoC sits on
+/// a different rail and is reported separately through `cpu_temp_c`, never folded into
+/// this number or the power derived from it.
+const CURRENT_EMA_ALPHA: f64 = 0.2;
+
 /// How often Goal PWM follows the battery ([`duck_control::goal_pwm_for`]). The EMA it reads
 /// already moves over ~10 s, and a pack drains over an hour: anything faster rewrites fifteen
 /// servos to learn nothing, anything much slower leaves a fresh pack's first minutes uncapped.
@@ -907,6 +916,11 @@ struct RobotState {
     /// distinction that has to survive to the wire, since zero volts and unknown volts look
     /// nothing alike to whoever is deciding whether to charge the robot.
     battery_v: AtomicU64,
+    /// Summed `present_current` across the servos, EMA-smoothed, as `f64::to_bits`.
+    /// Zero means *not read yet*, the same sentinel as the battery: a live bus reports a
+    /// small quiescent current even with torque off, so zero is not a plausible reading.
+    /// Multiply by [`Self::battery_v`] for the servo-bus power estimate.
+    current_ma: AtomicU64,
     /// Hottest servo of the last thermal sample: temperature as `f64::to_bits`, and which
     /// joint it was. Zero means *not read yet*, same as the battery.
     motor_max_c: AtomicU64,
@@ -1130,6 +1144,7 @@ impl RobotState {
             bus_missing: ArcSwap::from_pointee(Vec::new()),
             imu_missing: AtomicBool::new(false),
             battery_v: AtomicU64::new(0),
+            current_ma: AtomicU64::new(0),
             motor_max_c: AtomicU64::new(0),
             motor_mean_c: AtomicU64::new(0),
             motor_hottest: AtomicU32::new(0),
@@ -3312,6 +3327,9 @@ async fn control_loop<T: RobotIo>(
     let mut last_census: Option<Instant> = None;
     let mut bus_drops_quiet = 0u32;
     let mut bus_drops_window = 0u32;
+    // Highest smoothed servo current in this summary window, for spotting load spikes that
+    // a five-minute average would bury. Reset with the summary.
+    let mut current_peak_window = 0.0f64;
     let mut was_driving = false;
     // Whether this enable has had its posture check — see `posture`. Once per enable, so a bus
     // hiccup that pauses the driving for a few ticks does not re-judge a robot mid-stride.
@@ -3663,6 +3681,18 @@ async fn control_loop<T: RobotIo>(
         let mut sensors = coast.sample(fresh);
 
         if let Some(fresh) = fresh.as_ref() {
+            // The meter reads only genuine bus samples. A coasted tick reuses the previous
+            // sample, so feeding it here would double-count the same current.
+            let total_ma: f64 = fresh.currents_ma.iter().sum();
+            let smoothed_ma = ema_current(
+                f64::from_bits(state.current_ma.load(Ordering::Relaxed)),
+                total_ma,
+            );
+            state
+                .current_ma
+                .store(smoothed_ma.to_bits(), Ordering::Relaxed);
+            current_peak_window = current_peak_window.max(smoothed_ma);
+
             safety.observe(fresh, period);
             // Only once the orientation filter has converged: seeding the anchor from a
             // quaternion that is still swinging would put the world origin somewhere the
@@ -6086,6 +6116,10 @@ async fn control_loop<T: RobotIo>(
                 ))),
                 skeleton: mapping::skeleton_at(&sensors.positions),
                 hearing: pet.as_ref().map(|_| hearing),
+                power: servo_power_state(
+                    f64::from_bits(state.battery_v.load(Ordering::Relaxed)),
+                    f64::from_bits(state.current_ma.load(Ordering::Relaxed)),
+                ),
             });
             if official_subscribed {
                 let _ = state.state_tx.send(frame.clone());
@@ -6185,6 +6219,11 @@ async fn control_loop<T: RobotIo>(
             }
 
             if last_summary.elapsed() >= LOOP_SUMMARY_INTERVAL {
+                let battery_v = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
+                let current_ma = f64::from_bits(state.current_ma.load(Ordering::Relaxed));
+                let servo_w = servo_power_mw(battery_v, current_ma)
+                    .map(|mw| format!("{:.2}", mw / 1000.0))
+                    .unwrap_or_else(|| "n/a".to_owned());
                 tracing::info!(
                     total = ticks,
                     hz = format!("{hz:.1}"),
@@ -6194,10 +6233,10 @@ async fn control_loop<T: RobotIo>(
                     bus_drops = bus_drops_window,
                     driving,
                     fallen = safety.fallen(),
-                    battery_v = format!(
-                        "{:.2}",
-                        f64::from_bits(state.battery_v.load(Ordering::Relaxed))
-                    ),
+                    battery_v = format!("{battery_v:.2}"),
+                    current_ma = format!("{current_ma:.0}"),
+                    current_peak_ma = format!("{:.0}", current_peak_window),
+                    servo_w,
                     goal_pwm = safety.goal_pwm(),
                     motor_max_c = format!(
                         "{:.0}",
@@ -6211,6 +6250,7 @@ async fn control_loop<T: RobotIo>(
                 );
                 last_summary = Instant::now();
                 bus_drops_window = 0;
+                current_peak_window = 0.0;
             }
         }
     }
@@ -6345,6 +6385,37 @@ fn limit_name(limit: duck_control::safety::Limit) -> &'static str {
         Limit::Range => "joint_range",
         Limit::NotFinite => "not_finite",
     }
+}
+
+/// One tick's contribution to the servo current EMA.
+///
+/// Seeds from the first reading rather than blending up from zero, for the same reason the
+/// battery EMA does: ramping up from a sentinel would spend the first ~0.5 s under-reporting
+/// current as if the robot were drawing nothing.
+fn ema_current(previous: f64, sample_ma: f64) -> f64 {
+    if previous <= 0.0 {
+        sample_ma
+    } else {
+        CURRENT_EMA_ALPHA * sample_ma + (1.0 - CURRENT_EMA_ALPHA) * previous
+    }
+}
+
+/// Estimated servo-bus power in milliwatts: pack voltage × summed servo current.
+///
+/// `None` until both readings exist, so the summary logs an explicit `n/a` rather than a
+/// plausible-looking `0.00 W` on a board that has not answered yet. Deliberately excludes
+/// the SoC and the rest of the board, which draw from a different rail.
+fn servo_power_mw(volts: f64, current_ma: f64) -> Option<f64> {
+    (volts > 0.0 && current_ma > 0.0).then_some(volts * current_ma)
+}
+
+/// The `robot.state` form of [`servo_power_mw`]: watts beside the summed current they came from.
+/// Absent until both readings exist, so a client never sees a fabricated zero.
+fn servo_power_state(volts: f64, current_ma: f64) -> Option<proto::ServoPowerState> {
+    servo_power_mw(volts, current_ma).map(|mw| proto::ServoPowerState {
+        current_ma,
+        servo_w: mw / 1000.0,
+    })
 }
 
 /// Sample and publish everything that does not need sampling every tick, once per
@@ -12796,6 +12867,56 @@ mod tests {
         ticked(&s, 1);
         assert_eq!(s.battery_v.load(Ordering::Relaxed), 0);
         assert!(s.health().battery.is_none());
+    }
+
+    /// The meter seeds from the first real reading rather than easing up from the "not read
+    /// yet" sentinel, and then smooths subsequent ticks so one footfall does not define the
+    /// five-minute average.
+    #[test]
+    fn servo_current_ema_seeds_then_smooths() {
+        assert_eq!(ema_current(0.0, 400.0), 400.0);
+        let next = ema_current(400.0, 800.0);
+        assert!((next - 480.0).abs() < 1e-9);
+        assert!(next > 400.0 && next < 800.0);
+    }
+
+    /// Servo-bus power is pack voltage × summed servo current, in milliwatts, and stays
+    /// absent until both readings exist. The SoC is on a different rail and is never part
+    /// of this number.
+    #[test]
+    fn servo_power_requires_both_readings() {
+        assert_eq!(servo_power_mw(7.4, 0.0), None);
+        assert_eq!(servo_power_mw(0.0, 400.0), None);
+        assert_eq!(servo_power_mw(7.4, 400.0), Some(2960.0));
+    }
+
+    /// The state stream carries the same estimate in watts, with the current that produced it,
+    /// and stays absent until both readings land.
+    #[test]
+    fn servo_power_state_carries_watts_and_current() {
+        assert_eq!(servo_power_state(7.4, 0.0), None);
+        assert_eq!(servo_power_state(0.0, 400.0), None);
+        assert_eq!(
+            servo_power_state(7.4, 400.0),
+            Some(proto::ServoPowerState {
+                current_ma: 400.0,
+                servo_w: 2.96,
+            })
+        );
+    }
+
+    /// Zero is the "not read yet" sentinel on the atomic, just as it is for the battery.
+    #[test]
+    fn an_unread_servo_current_is_zero() {
+        let s = state();
+        assert_eq!(s.current_ma.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            servo_power_mw(
+                f64::from_bits(s.battery_v.load(Ordering::Relaxed)),
+                f64::from_bits(s.current_ma.load(Ordering::Relaxed)),
+            ),
+            None
+        );
     }
 
     /// The reading travels on every answer, not only the healthy one — a robot that is

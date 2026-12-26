@@ -727,7 +727,16 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// (`robot.rawSubscribe`), BNO08x IMU fusion state and roller-action readback. (On the 0.21.1
 /// base the same additions were API62.) This number is the replica's contract on this base and is
 /// distinct from whatever upstream later numbers 73.
-pub const API_VERSION: u32 = 73;
+///
+/// # v74 — `power`, the servo-bus electricity meter
+///
+/// One `Option<ServoPowerState>` on [`RobotState`], carrying the smoothed sum of the currents
+/// every servo already reports each tick and the resulting power estimate from the pack voltage.
+/// It is additive on the state stream: an older `robotd` leaves the field absent, so a new client
+/// shows no power rather than inventing a zero, and an older client ignores the field it does not
+/// know. The unit is watts on the **servo bus only** — the SoC draws from a different rail and is
+/// not part of it.
+pub const API_VERSION: u32 = 74;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -5677,6 +5686,24 @@ pub struct RobotState {
     /// `[audio] pet_detect` off, no microphone, or a daemon predating v60.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hearing: Option<HearingState>,
+    /// Estimated servo-bus power, when both the servo current and the pack voltage have been
+    /// read. Absent from a daemon predating it, and before the first readings on this one. (v74)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<ServoPowerState>,
+}
+
+/// The electricity meter in [`RobotState::power`]: what the servos are drawing right now.
+///
+/// Derived from values the bus already reports, not a new sensor. Deliberately excludes the SoC
+/// and the rest of the board, which draw from a different rail — this is the number to compare
+/// postures with, not the whole robot's wall draw.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServoPowerState {
+    /// Smoothed sum of all servos' `present_current`, in mA.
+    pub current_ma: f64,
+    /// Estimated servo-bus power in watts: pack voltage × summed servo current.
+    pub servo_w: f64,
 }
 
 /// What the microphone hears, in [`RobotState::hearing`]. (v60)
@@ -9076,7 +9103,37 @@ mod tests {
             frames: None,
             skeleton: Vec::new(),
             hearing: None,
+            power: None,
         }
+    }
+
+    /// The servo power estimate is additive: present once measured, absent before the first
+    /// readings, and absent from a `robotd` predating v74 rather than a plausible-looking zero.
+    #[test]
+    fn servo_power_is_additive_and_round_trips() {
+        let mut state = a_state();
+        let absent = serde_json::to_string(&state).unwrap();
+        assert!(!absent.contains(r#""power""#), "{absent}");
+        let back: RobotState = serde_json::from_str(&absent).unwrap();
+        assert_eq!(back.power, None);
+
+        state.power = Some(ServoPowerState {
+            current_ma: 420.0,
+            servo_w: 3.108,
+        });
+        let present = serde_json::to_string(&state).unwrap();
+        assert!(
+            present.contains(r#""power":{"current_ma":420.0,"servo_w":3.108}"#),
+            "{present}"
+        );
+        let back: RobotState = serde_json::from_str(&present).unwrap();
+        assert_eq!(back.power, state.power);
+
+        // A frame from a daemon predating the field still parses as absent.
+        let mut wire: serde_json::Value = serde_json::from_str(&present).unwrap();
+        wire.as_object_mut().unwrap().remove("power");
+        let old: RobotState = serde_json::from_str(&wire.to_string()).unwrap();
+        assert_eq!(old.power, None);
     }
 
     /// An unlimited command must not carry an empty array — a consumer checking
