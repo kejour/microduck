@@ -6224,6 +6224,18 @@ async fn control_loop<T: RobotIo>(
                 let servo_w = servo_power_mw(battery_v, current_ma)
                     .map(|mw| format!("{:.2}", mw / 1000.0))
                     .unwrap_or_else(|| "n/a".to_owned());
+                // No reading is not a reading of zero: an unverified current scale leaves the
+                // sentinel in place, and a `0` there would look like an idle bus.
+                let current_ma = if current_ma > 0.0 {
+                    format!("{current_ma:.0}")
+                } else {
+                    "n/a".to_owned()
+                };
+                let current_peak_ma = if current_peak_window > 0.0 {
+                    format!("{current_peak_window:.0}")
+                } else {
+                    "n/a".to_owned()
+                };
                 tracing::info!(
                     total = ticks,
                     hz = format!("{hz:.1}"),
@@ -6234,8 +6246,8 @@ async fn control_loop<T: RobotIo>(
                     driving,
                     fallen = safety.fallen(),
                     battery_v = format!("{battery_v:.2}"),
-                    current_ma = format!("{current_ma:.0}"),
-                    current_peak_ma = format!("{:.0}", current_peak_window),
+                    current_ma,
+                    current_peak_ma,
                     servo_w,
                     goal_pwm = safety.goal_pwm(),
                     motor_max_c = format!(
@@ -6393,6 +6405,12 @@ fn limit_name(limit: duck_control::safety::Limit) -> &'static str {
 /// battery EMA does: ramping up from a sentinel would spend the first ~0.5 s under-reporting
 /// current as if the robot were drawing nothing.
 fn ema_current(previous: f64, sample_ma: f64) -> f64 {
+    // A non-finite sample is the driver saying "I do not know the current in mA" — the FT5
+    // runtime reports NaN until its current scale is verified. Drop to the "not read"
+    // sentinel instead of letting one NaN poison the EMA for the rest of the power-on.
+    if !sample_ma.is_finite() || sample_ma < 0.0 {
+        return 0.0;
+    }
     if previous <= 0.0 {
         sample_ma
     } else {
@@ -12878,6 +12896,17 @@ mod tests {
         let next = ema_current(400.0, 800.0);
         assert!((next - 480.0).abs() < 1e-9);
         assert!(next > 400.0 && next < 800.0);
+    }
+
+    /// The FT5 runtime hands out NaN until its current scale is verified, and a single NaN
+    /// would otherwise stick in the EMA forever. Unknown falls back to the not-read sentinel
+    /// so the summary says `n/a`, and the next finite reading seeds the meter afresh.
+    #[test]
+    fn a_nan_current_does_not_poison_the_ema() {
+        assert_eq!(ema_current(0.0, f64::NAN), 0.0);
+        assert_eq!(ema_current(480.0, f64::NAN), 0.0);
+        assert_eq!(ema_current(480.0, -1.0), 0.0);
+        assert_eq!(ema_current(0.0, 400.0), 400.0);
     }
 
     /// Servo-bus power is pack voltage × summed servo current, in milliwatts, and stays
