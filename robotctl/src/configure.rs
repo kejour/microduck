@@ -156,6 +156,10 @@ fn apply_for(key: &str) -> Option<Apply> {
     let (section, name) = key.split_once('.')?;
     Some(match section {
         "media" | "duck_detector" | "person_detector" => Apply::Restart("mediad"),
+        // Replica (control.66): `mediad`'s auto-exposure loop re-reads `[camera_ae]` from the
+        // file itself every couple of ticks (`mediad/src/exposure.rs`), and keeps the running
+        // ceilings if the file will not load — so there is nothing to restart.
+        "camera_ae" => Apply::Live("mediad"),
         // `mapd` reads `[map]` once, at startup; restarting it saves the map on the way down.
         "map" => Apply::Restart("mapd"),
         // `updaterd` reads the board before every check, for the hardware revision a release is
@@ -1724,6 +1728,18 @@ mod tests {
         }
         let plan = plan_for_keys(["trunk_imu.source", "head_imu.enabled"].into_iter());
         assert_eq!(plan.restart, vec!["robotd", "tofd"]);
+    }
+
+    /// `[camera_ae]` is re-read by `mediad`'s exposure loop, so a change is live rather than a
+    /// restart — restarting `mediad` would drop the camera stream over a gain ceiling.
+    #[test]
+    fn camera_ae_is_live_in_mediad_and_disturbs_nothing() {
+        for key in ["camera_ae.max_exposure_lines", "camera_ae.max_digital_gain"] {
+            assert_eq!(apply_for(key), Some(Apply::Live("mediad")));
+        }
+        let plan = plan_for_written(&["camera_ae.max_digital_gain".to_string()]);
+        assert_eq!(plan.live, vec!["mediad"]);
+        assert!(plan.is_quiet(), "{plan:?}");
     }
 
     /// `allow_community` sits in `[policy]` but belongs to `updaterd`, which reads it before every
