@@ -2297,6 +2297,9 @@ impl FeetechIo {
             } else {
                 f64::NAN
             };
+            // Decoded unconditionally: the register is read on every tick either way, and an
+            // unverified scale makes it dimensionless, not absent.
+            out.currents_raw[i] = sample.current_raw.abs();
             volts += fb.volts;
             temps[i] = f64::from(fb.temperature_c);
             joints.push(FeetechJointDiagnostic {
@@ -2390,6 +2393,11 @@ impl RobotIo for FeetechIo {
     }
     fn measures_load(&self) -> bool {
         false
+    }
+    /// The register is decoded whether or not the mA scale is verified; the counts are what
+    /// this backend always has.
+    fn measures_raw_load(&self) -> bool {
+        true
     }
     fn read(&mut self) -> Result<Sensors> {
         self.read_sample(true)

@@ -921,6 +921,12 @@ struct RobotState {
     /// small quiescent current even with torque off, so zero is not a plausible reading.
     /// Multiply by [`Self::battery_v`] for the servo-bus power estimate.
     current_ma: AtomicU64,
+    /// Summed raw present-current register counts across the servos, EMA-smoothed, as
+    /// `f64::to_bits`. For a bus whose mA scale is not verified — Feetech reports counts, not
+    /// milliamps, until calibration says otherwise. Zero means *not read yet*, the same
+    /// sentinel as [`Self::current_ma`]. Dimensionless: compare postures with it, never call
+    /// it watts.
+    current_raw: AtomicU64,
     /// Hottest servo of the last thermal sample: temperature as `f64::to_bits`, and which
     /// joint it was. Zero means *not read yet*, same as the battery.
     motor_max_c: AtomicU64,
@@ -1145,6 +1151,7 @@ impl RobotState {
             imu_missing: AtomicBool::new(false),
             battery_v: AtomicU64::new(0),
             current_ma: AtomicU64::new(0),
+            current_raw: AtomicU64::new(0),
             motor_max_c: AtomicU64::new(0),
             motor_mean_c: AtomicU64::new(0),
             motor_hottest: AtomicU32::new(0),
@@ -3330,6 +3337,8 @@ async fn control_loop<T: RobotIo>(
     // Highest smoothed servo current in this summary window, for spotting load spikes that
     // a five-minute average would bury. Reset with the summary.
     let mut current_peak_window = 0.0f64;
+    // The same high-water mark for the raw-count meter, when that is the one being fed.
+    let mut current_raw_peak_window = 0.0f64;
     let mut was_driving = false;
     // Whether this enable has had its posture check — see `posture`. Once per enable, so a bus
     // hiccup that pauses the driving for a few ticks does not re-judge a robot mid-stride.
@@ -3683,15 +3692,32 @@ async fn control_loop<T: RobotIo>(
         if let Some(fresh) = fresh.as_ref() {
             // The meter reads only genuine bus samples. A coasted tick reuses the previous
             // sample, so feeding it here would double-count the same current.
-            let total_ma: f64 = fresh.currents_ma.iter().sum();
-            let smoothed_ma = ema_current(
-                f64::from_bits(state.current_ma.load(Ordering::Relaxed)),
-                total_ma,
-            );
-            state
-                .current_ma
-                .store(smoothed_ma.to_bits(), Ordering::Relaxed);
-            current_peak_window = current_peak_window.max(smoothed_ma);
+            //
+            // Two scales of the same register, each gated by what the backend admits to:
+            // milliamps once the bus's mA scale is verified, raw counts otherwise. A bus with
+            // neither leaves both sentinels untouched.
+            if safety.measures_load() {
+                let total_ma: f64 = fresh.currents_ma.iter().sum();
+                let smoothed_ma = ema_current(
+                    f64::from_bits(state.current_ma.load(Ordering::Relaxed)),
+                    total_ma,
+                );
+                state
+                    .current_ma
+                    .store(smoothed_ma.to_bits(), Ordering::Relaxed);
+                current_peak_window = current_peak_window.max(smoothed_ma);
+            }
+            if safety.measures_raw_load() {
+                let total_raw: f64 = fresh.currents_raw.iter().map(|&c| f64::from(c)).sum();
+                let smoothed_raw = ema_current(
+                    f64::from_bits(state.current_raw.load(Ordering::Relaxed)),
+                    total_raw,
+                );
+                state
+                    .current_raw
+                    .store(smoothed_raw.to_bits(), Ordering::Relaxed);
+                current_raw_peak_window = current_raw_peak_window.max(smoothed_raw);
+            }
 
             safety.observe(fresh, period);
             // Only once the orientation filter has converged: seeding the anchor from a
@@ -6119,6 +6145,7 @@ async fn control_loop<T: RobotIo>(
                 power: servo_power_state(
                     f64::from_bits(state.battery_v.load(Ordering::Relaxed)),
                     f64::from_bits(state.current_ma.load(Ordering::Relaxed)),
+                    f64::from_bits(state.current_raw.load(Ordering::Relaxed)),
                 ),
             });
             if official_subscribed {
@@ -6236,6 +6263,19 @@ async fn control_loop<T: RobotIo>(
                 } else {
                     "n/a".to_owned()
                 };
+                // The uncalibrated meter reads in the bus's own counts: same n/a rule, because
+                // a zero here would look like an idle bus rather than an unread register.
+                let current_raw = f64::from_bits(state.current_raw.load(Ordering::Relaxed));
+                let current_raw = if current_raw > 0.0 {
+                    format!("{current_raw:.0}")
+                } else {
+                    "n/a".to_owned()
+                };
+                let current_raw_peak = if current_raw_peak_window > 0.0 {
+                    format!("{current_raw_peak_window:.0}")
+                } else {
+                    "n/a".to_owned()
+                };
                 tracing::info!(
                     total = ticks,
                     hz = format!("{hz:.1}"),
@@ -6248,6 +6288,8 @@ async fn control_loop<T: RobotIo>(
                     battery_v = format!("{battery_v:.2}"),
                     current_ma,
                     current_peak_ma,
+                    current_raw,
+                    current_raw_peak,
                     servo_w,
                     goal_pwm = safety.goal_pwm(),
                     motor_max_c = format!(
@@ -6263,6 +6305,7 @@ async fn control_loop<T: RobotIo>(
                 last_summary = Instant::now();
                 bus_drops_window = 0;
                 current_peak_window = 0.0;
+                current_raw_peak_window = 0.0;
             }
         }
     }
@@ -6427,13 +6470,21 @@ fn servo_power_mw(volts: f64, current_ma: f64) -> Option<f64> {
     (volts > 0.0 && current_ma > 0.0).then_some(volts * current_ma)
 }
 
-/// The `robot.state` form of [`servo_power_mw`]: watts beside the summed current they came from.
-/// Absent until both readings exist, so a client never sees a fabricated zero.
-fn servo_power_state(volts: f64, current_ma: f64) -> Option<proto::ServoPowerState> {
-    servo_power_mw(volts, current_ma).map(|mw| proto::ServoPowerState {
-        current_ma,
-        servo_w: mw / 1000.0,
-    })
+/// The `robot.state` form of the meter: watts beside the summed current they came from when
+/// the bus has a verified mA scale, and the dimensionless count sum when it does not. Each
+/// reading is absent when it was not measured, and the whole block is absent when neither
+/// exists, so a client never sees a fabricated zero in place of a number.
+fn servo_power_state(
+    volts: f64,
+    current_ma: f64,
+    current_raw: f64,
+) -> Option<proto::ServoPowerState> {
+    let state = proto::ServoPowerState {
+        current_ma: (current_ma > 0.0).then_some(current_ma),
+        servo_w: servo_power_mw(volts, current_ma).map(|mw| mw / 1000.0),
+        current_raw: (current_raw > 0.0).then_some(current_raw),
+    };
+    (state.current_ma.is_some() || state.current_raw.is_some()).then_some(state)
 }
 
 /// Sample and publish everything that does not need sampling every tick, once per
@@ -12920,16 +12971,39 @@ mod tests {
     }
 
     /// The state stream carries the same estimate in watts, with the current that produced it,
-    /// and stays absent until both readings land.
+    /// and stays absent until something has been measured.
     #[test]
     fn servo_power_state_carries_watts_and_current() {
-        assert_eq!(servo_power_state(7.4, 0.0), None);
-        assert_eq!(servo_power_state(0.0, 400.0), None);
+        assert_eq!(servo_power_state(7.4, 0.0, 0.0), None);
+        // A current with no pack voltage yet is still a current; only the watts wait.
         assert_eq!(
-            servo_power_state(7.4, 400.0),
+            servo_power_state(0.0, 400.0, 0.0),
             Some(proto::ServoPowerState {
-                current_ma: 400.0,
-                servo_w: 2.96,
+                current_ma: Some(400.0),
+                servo_w: None,
+                current_raw: None,
+            })
+        );
+        assert_eq!(
+            servo_power_state(7.4, 400.0, 0.0),
+            Some(proto::ServoPowerState {
+                current_ma: Some(400.0),
+                servo_w: Some(2.96),
+                current_raw: None,
+            })
+        );
+    }
+
+    /// A bus without a verified mA scale sends counts alone: no milliamps and no watts, since
+    /// either would be a unit invented for a register nobody has calibrated.
+    #[test]
+    fn an_uncalibrated_bus_reports_counts_without_inventing_watts() {
+        assert_eq!(
+            servo_power_state(7.4, 0.0, 8421.0),
+            Some(proto::ServoPowerState {
+                current_ma: None,
+                servo_w: None,
+                current_raw: Some(8421.0),
             })
         );
     }
@@ -12939,6 +13013,7 @@ mod tests {
     fn an_unread_servo_current_is_zero() {
         let s = state();
         assert_eq!(s.current_ma.load(Ordering::Relaxed), 0);
+        assert_eq!(s.current_raw.load(Ordering::Relaxed), 0);
         assert_eq!(
             servo_power_mw(
                 f64::from_bits(s.battery_v.load(Ordering::Relaxed)),

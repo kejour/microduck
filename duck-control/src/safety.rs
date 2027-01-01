@@ -516,6 +516,13 @@ impl<T: RobotIo> Safety<T> {
         self.io.measures_load()
     }
 
+    /// Whether the backend fills [`Sensors::currents_raw`]: a real reading in bus counts, for
+    /// a bus that has a current register but no verified millamp scale. See
+    /// [`RobotIo::measures_raw_load`].
+    pub fn measures_raw_load(&self) -> bool {
+        self.io.measures_raw_load()
+    }
+
     /// Borrow the wrapped IO. Test-only, and deliberately not public: handing this out in
     /// production would defeat the point of safety owning the writer.
     #[cfg(test)]

@@ -25,6 +25,12 @@ pub struct Sensors {
     /// A backend with an unknown current scale reports `NaN` and returns false from
     /// [`RobotIo::measures_load`], as Feetech does, so unavailable load is never zero load.
     pub currents_ma: [f64; NUM_JOINTS],
+    /// Present current in the bus's own register counts, absolute, for a backend that can
+    /// read the register but has no verified mA scale — Feetech before `units_verified`.
+    /// Only a reading when [`RobotIo::measures_raw_load`] says so; a backend without raw
+    /// counts leaves it at zero. Dimensionless: compare postures with it, never print watts
+    /// from it.
+    pub currents_raw: [i32; NUM_JOINTS],
     pub imu: ImuData,
 }
 
@@ -34,6 +40,7 @@ impl Default for Sensors {
             positions: [0.0; NUM_JOINTS],
             velocities: [0.0; NUM_JOINTS],
             currents_ma: [0.0; NUM_JOINTS],
+            currents_raw: [0; NUM_JOINTS],
             imu: ImuData::default(),
         }
     }
@@ -136,6 +143,16 @@ pub trait RobotIo {
     /// velocity from the physics and may have no load to report at all.
     fn measures_load(&self) -> bool {
         true
+    }
+
+    /// Whether [`Sensors::currents_raw`] carries a reading.
+    ///
+    /// Separate from [`Self::measures_load`] on purpose: Feetech decodes the present-current
+    /// register on every tick, but its millamp scale is declared by calibration and until that
+    /// is verified `currents_ma` is `NaN` by contract. The raw counts are still a real reading,
+    /// just dimensionless — enough to compare one posture with another, never to print watts.
+    fn measures_raw_load(&self) -> bool {
+        false
     }
 
     /// Per-joint feedback-loss holds; other joints keep their current targets.

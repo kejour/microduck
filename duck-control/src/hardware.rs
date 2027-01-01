@@ -37,6 +37,9 @@ impl RobotIo for HardwareIo {
     fn measures_load(&self) -> bool {
         self.inner().measures_load()
     }
+    fn measures_raw_load(&self) -> bool {
+        self.inner().measures_raw_load()
+    }
     fn held_joint_positions(&self) -> [Option<f64>; crate::model::NUM_JOINTS] {
         self.inner().held_joint_positions()
     }

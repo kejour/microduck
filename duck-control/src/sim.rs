@@ -282,6 +282,9 @@ impl RobotIo for RemoteIo {
                 gravity: frame.imu.gravity,
                 quat: frame.imu.quat,
             },
+            // The simulator's wire reports milliamps or nothing; it has no raw-count register,
+            // and `measures_raw_load` stays false so nothing reads this.
+            ..Sensors::default()
         })
     }
 

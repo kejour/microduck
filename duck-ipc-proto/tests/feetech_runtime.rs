@@ -1,10 +1,10 @@
 //! Replica extension of the official protocol (0.23.2 base: official v72 + replica = API73;
-//! plus the additive servo power meter = API74).
+//! plus the additive servo meter = API75).
 use duck_ipc_proto::{API_VERSION, Request};
 
 #[test]
 fn experimental_feetech_runtime_has_an_explicit_api_version() {
-    assert_eq!(API_VERSION, 74);
+    assert_eq!(API_VERSION, 75);
 }
 
 #[test]

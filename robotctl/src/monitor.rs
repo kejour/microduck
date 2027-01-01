@@ -2502,8 +2502,15 @@ impl View {
         // voltage. Last among the trimmings: a narrow terminal keeps the temperatures, which
         // say whether something is about to be damaged, and drops this first. The full reading
         // (current as well as watts) is on every line of `robotctl monitor --json`.
+        //
+        // A bus without a verified mA scale has no watts to give; it reports register counts
+        // instead, and those are printed as counts — never scaled or labelled as power.
         if let Some(power) = self.latest.as_ref().and_then(|s| s.power.as_ref()) {
-            trimmings.push(Span::raw(format!(" · servo {:.2} W", power.servo_w)));
+            if let Some(watts) = power.servo_w {
+                trimmings.push(Span::raw(format!(" · servo {watts:.2} W")));
+            } else if let Some(raw) = power.current_raw {
+                trimmings.push(Span::raw(format!(" · load {raw:.0}")));
+            }
         }
 
         // The label is nine columns, like `limits`, `head` and `odom` above it.
@@ -3985,14 +3992,31 @@ mod tests {
     fn the_frame_shows_the_servo_power_estimate() {
         let mut state = a_state();
         state.power = Some(proto::ServoPowerState {
-            current_ma: 420.0,
-            servo_w: 3.12,
+            current_ma: Some(420.0),
+            servo_w: Some(3.12),
+            current_raw: None,
         });
         let screen = draw_with_health(140, 32, &state, a_health());
         assert!(screen.contains("servo 3.12 W"), "{screen}");
 
         let screen = draw_with_health(140, 32, &a_state(), a_health());
         assert!(!screen.contains(" · servo "), "{screen}");
+    }
+
+    /// A bus with no verified mA scale sends counts, not watts. The row prints them as counts
+    /// and does not dress them up as power — `servo 0.00 W` here would be a fabricated number.
+    #[test]
+    fn an_uncalibrated_meter_shows_counts_and_never_watts() {
+        let mut state = a_state();
+        state.power = Some(proto::ServoPowerState {
+            current_ma: None,
+            servo_w: None,
+            current_raw: Some(8421.0),
+        });
+        let screen = draw_with_health(140, 32, &state, a_health());
+        assert!(screen.contains(" · load 8421"), "{screen}");
+        assert!(!screen.contains("servo"), "{screen}");
+        assert!(!screen.contains(" W"), "{screen}");
     }
 
     /// A board wound down to 408 MHz says so on the row, short form. The temperature alone
@@ -4278,8 +4302,9 @@ mod tests {
     fn the_power_estimate_is_dropped_before_the_temperatures() {
         let mut state = a_state();
         state.power = Some(proto::ServoPowerState {
-            current_ma: 420.0,
-            servo_w: 3.12,
+            current_ma: Some(420.0),
+            servo_w: Some(3.12),
+            current_raw: None,
         });
         let mut view = View::new(20, None);
         assert!(view.absorb(Update::State(Box::new(state))).is_ok());
